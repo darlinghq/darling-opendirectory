@@ -436,9 +436,8 @@ int main (int argc, char * const argv[]) {
 
 	ReadConfigFile(&maxCache, &defExp, &defNegExp, &logSize, &loginExp);
 	InitializeUserGroup(maxCache, defExp, defNegExp, logSize, loginExp);
-	InitializeListener();
-	
-	StartListeningKernel();
+	if (InitializeListener())
+		StartListeningKernel();
 	StartListening(NULL);
 
 	dprintf(LOG_INFO, "Shutting down.");
