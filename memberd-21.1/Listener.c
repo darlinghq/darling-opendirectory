@@ -26,6 +26,7 @@
 
 #import <sys/types.h>
 #import <sys/syscall.h>
+#import <errno.h>
 #import <stdlib.h>
 #import <string.h>
 #import <unistd.h>
@@ -189,10 +190,12 @@ void server_init(mach_port_t restart_service_port, int enableRestart)
 	return;
 }
 
-void InitializeListener()
+// Returns whether the kernel resolves identities through memberd.
+int InitializeListener()
 {
 	kern_return_t result = 0;
 	mach_port_t server_port = MACH_PORT_NULL;
+	int kernel = 1;
 	
 	if (server_active(&server_port))
 	{
@@ -203,7 +206,15 @@ void InitializeListener()
 	server_init(server_port, 1);
 
 	// must be superuser when we make this call, could drop privs immediately afterwards
-	if ((result = syscall(SYS_identitysvc, KAUTH_EXTLOOKUP_REGISTER, 0)) != 0)
+	if ((result = syscall(SYS_identitysvc, KAUTH_EXTLOOKUP_REGISTER, 0)) != 0 && errno == ENOSYS)
+	{
+		// Darling's kernel has no external identity resolver, so memberd
+		// serves only its Mach clients; exiting made launchd restart it every 10 seconds.
+		syslog(LOG_INFO, "Kernel has no identity resolver; serving Mach requests only\n");
+		result = 0;
+		kernel = 0;
+	}
+	else if (result != 0)
 	{
 		syslog(LOG_CRIT, "Got error %d trying to register with kernel\n", result);
 		// XXX this is not really good, as whatever is starting us will just try again
@@ -213,6 +224,7 @@ void InitializeListener()
 	pthread_mutex_init (&gListenMutex, NULL) ;
 	pthread_mutex_init (&gProcessMutex, NULL) ;
 	pthread_key_create(&gThreadKey, NULL);
+	return kernel;
 //	printf("senum = %lu, sdenom = %lu\n", mti.numer, mti.denom);
 }
 
