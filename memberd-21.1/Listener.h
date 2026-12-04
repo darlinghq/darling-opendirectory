@@ -40,7 +40,7 @@ extern pthread_mutex_t gProcessMutex;
 
 extern bool gDebug;
 
-void InitializeListener();
+int InitializeListener();
 
 uint32_t GetElapsedSeconds();
 uint64_t GetElapsedMicroSeconds();
