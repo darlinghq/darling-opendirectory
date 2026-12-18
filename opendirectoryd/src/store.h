@@ -24,6 +24,7 @@
 
 #define ODS_STR_SIZE 1024
 #define ODS_UUID_SIZE 37
+#define ODS_MEMBERS_MAX 256
 #define ODS_RECORDS_MAX 4096 /* per kind */
 
 typedef struct {
@@ -34,8 +35,18 @@ typedef struct {
 } ods_user_t;
 
 typedef struct {
+	char name[ODS_NAME_SIZE];
+	int32_t gid;
+	char uuid[ODS_UUID_SIZE];
+	size_t nmembers;
+	char (*members)[ODS_NAME_SIZE]; /* user names; copied by the store */
+} ods_group_t;
+
+typedef struct {
 	ods_user_t* users;
 	size_t nusers, cap_users;
+	ods_group_t* groups;
+	size_t ngroups, cap_groups;
 } ods_store_t;
 
 void ods_store_init(ods_store_t*);
@@ -45,12 +56,19 @@ void ods_store_free(ods_store_t*);
 ods_err_t ods_store_add_user(ods_store_t*, const ods_user_t*);
 ods_err_t ods_store_replace_user(ods_store_t*, const ods_user_t*); /* matched by name */
 ods_err_t ods_store_remove_user(ods_store_t*, const char* name);
+ods_err_t ods_store_add_group(ods_store_t*, const ods_group_t*);
+ods_err_t ods_store_replace_group(ods_store_t*, const ods_group_t*);
+ods_err_t ods_store_remove_group(ods_store_t*, const char* name);
 
 const ods_user_t* ods_store_user_by_name(const ods_store_t*, const char*);
 const ods_user_t* ods_store_user_by_uid(const ods_store_t*, int32_t);
 const ods_user_t* ods_store_user_by_uuid(const ods_store_t*, const char*);
+const ods_group_t* ods_store_group_by_name(const ods_store_t*, const char*);
+const ods_group_t* ods_store_group_by_gid(const ods_store_t*, int32_t);
+const ods_group_t* ods_store_group_by_uuid(const ods_store_t*, const char*);
 
 /* Enumerate in insertion order: start with *cursor = 0, stop on NULL. */
 const ods_user_t* ods_store_next_user(const ods_store_t*, size_t* cursor);
+const ods_group_t* ods_store_next_group(const ods_store_t*, size_t* cursor);
 
 #endif

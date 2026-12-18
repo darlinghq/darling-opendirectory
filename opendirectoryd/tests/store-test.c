@@ -19,6 +19,17 @@ static ods_user_t user(const char* name, int32_t uid, const char* uuid) {
 	return u;
 }
 
+static ods_group_t group(const char* name, int32_t gid, const char* uuid, char (*members)[ODS_NAME_SIZE], size_t n) {
+	ods_group_t g;
+	memset(&g, 0, sizeof(g));
+	snprintf(g.name, sizeof(g.name), "%s", name);
+	g.gid = gid;
+	snprintf(g.uuid, sizeof(g.uuid), "%s", uuid);
+	g.members = members;
+	g.nmembers = n;
+	return g;
+}
+
 static void validation_users(void) {
 	ods_store_t s;
 	ods_store_init(&s);
@@ -79,6 +90,35 @@ static void validation_users(void) {
 	ods_store_free(&s);
 }
 
+static void validation_groups(void) {
+	ods_store_t s;
+	ods_store_init(&s);
+	char m[ODS_MEMBERS_MAX + 1][ODS_NAME_SIZE];
+	for (size_t i = 0; i < ODS_MEMBERS_MAX + 1; ++i) snprintf(m[i], sizeof(m[i]), "u%zu", i);
+	ods_group_t g = group("g", 100, UUID_B, m, ODS_MEMBERS_MAX);
+	CHECK_ERR(ODS_OK, ods_store_add_group(&s, &g));
+	ods_store_remove_group(&s, "g");
+	g = group("g", 100, UUID_B, m, ODS_MEMBERS_MAX + 1);
+	CHECK_ERR(ODS_E_TOO_MANY_MEMBERS, ods_store_add_group(&s, &g));
+	strcpy(m[1], "a/b");
+	g = group("g", 100, UUID_B, m, 2);
+	CHECK_ERR(ODS_E_INVALID_NAME, ods_store_add_group(&s, &g));
+	strcpy(m[1], "u0");
+	CHECK_ERR(ODS_E_DUPLICATE, ods_store_add_group(&s, &g));
+	g = group("g", -1, UUID_B, m, 0);
+	CHECK_ERR(ODS_E_INVALID_ID, ods_store_add_group(&s, &g));
+	g = group("a:b", 1, UUID_B, NULL, 0);
+	CHECK_ERR(ODS_E_INVALID_NAME, ods_store_add_group(&s, &g));
+	g = group("g", 1, UUID_B, NULL, 1);
+	CHECK_ERR(ODS_E_INVALID_FIELD, ods_store_add_group(&s, &g));
+
+	CHECK_ERR(ODS_E_NOT_FOUND, ods_store_remove_group(&s, "nobody"));
+	g = group("ghost", 9, UUID_C, NULL, 0);
+	CHECK_ERR(ODS_E_NOT_FOUND, ods_store_replace_group(&s, &g));
+	CHECK(s.ngroups == 0);
+	ods_store_free(&s);
+}
+
 static void store_limit_users(void) {
 	ods_store_t s;
 	ods_store_init(&s);
@@ -91,6 +131,21 @@ static void store_limit_users(void) {
 	}
 	ods_user_t u = user("extra", 99999, UUID_A);
 	CHECK_ERR(ODS_E_FULL, ods_store_add_user(&s, &u));
+	ods_store_free(&s);
+}
+
+static void store_limit_groups(void) {
+	ods_store_t s;
+	ods_store_init(&s);
+	for (int i = 0; i < ODS_RECORDS_MAX; ++i) {
+		char n[32], uuid[ODS_UUID_SIZE];
+		snprintf(n, sizeof(n), "g%d", i);
+		snprintf(uuid, sizeof(uuid), "10000000-0000-0000-0000-%012d", i);
+		ods_group_t g = group(n, 1000 + i, uuid, NULL, 0);
+		CHECK_ERR(ODS_OK, ods_store_add_group(&s, &g));
+	}
+	ods_group_t g = group("extra", 99999, UUID_B, NULL, 0);
+	CHECK_ERR(ODS_E_FULL, ods_store_add_group(&s, &g));
 	ods_store_free(&s);
 }
 
@@ -138,9 +193,43 @@ static void duplicates_and_replace(void) {
 	ods_store_free(&s);
 }
 
+static void groups_and_replace(void) {
+	ods_store_t s;
+	ods_store_init(&s);
+	ods_user_t a = user("alice", 501, UUID_A);
+	CHECK_ERR(ODS_OK, ods_store_add_user(&s, &a));
+	char m[2][ODS_NAME_SIZE] = {"alice", "bob"};
+	ods_group_t g = group("staff", 20, UUID_D, m, 2);
+	CHECK_ERR(ODS_OK, ods_store_add_group(&s, &g));
+	ods_group_t h = group("staff", 21, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", m, 0);
+	CHECK_ERR(ODS_E_DUPLICATE, ods_store_add_group(&s, &h));
+	h = group("other", 20, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", m, 0);
+	CHECK_ERR(ODS_E_DUPLICATE, ods_store_add_group(&s, &h));
+	h = group("other", 21, UUID_A, m, 0); /* uuid of a user */
+	CHECK_ERR(ODS_E_DUPLICATE, ods_store_add_group(&s, &h));
+	h = group("other", 21, UUID_D, m, 0);
+	CHECK_ERR(ODS_E_DUPLICATE, ods_store_add_group(&s, &h));
+
+	char m2[1][ODS_NAME_SIZE] = {"carol"};
+	g = group("staff", 20, UUID_D, m2, 1);
+	CHECK_ERR(ODS_OK, ods_store_replace_group(&s, &g));
+	CHECK(ods_store_group_by_name(&s, "staff")->nmembers == 1);
+	CHECK(strcmp(ods_store_group_by_gid(&s, 20)->members[0], "carol") == 0);
+	CHECK(ods_store_group_by_uuid(&s, "dddddddd-dddd-dddd-dddd-dddddddddddd") == NULL);
+	CHECK(ods_store_group_by_uuid(&s, "44444444-4444-4444-4444-444444444444") != NULL);
+
+	/* the store copied the members */
+	strcpy(m2[0], "zzz");
+	CHECK(strcmp(ods_store_group_by_name(&s, "staff")->members[0], "carol") == 0);
+	ods_store_free(&s);
+}
+
 int main(void) {
 	validation_users();
+	validation_groups();
 	store_limit_users();
+	store_limit_groups();
 	duplicates_and_replace();
+	groups_and_replace();
 	return finish("store-test");
 }

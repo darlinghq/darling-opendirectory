@@ -62,23 +62,47 @@ static ods_err_t check_user(const ods_user_t* u) {
 	return check_uuid(u->uuid);
 }
 
+static ods_err_t check_group(const ods_group_t* g) {
+	ods_err_t e;
+	if ((e = check_name(g->name))) return e;
+	if (g->gid < 0) return ODS_E_INVALID_ID;
+	if (g->nmembers > ODS_MEMBERS_MAX) return ODS_E_TOO_MANY_MEMBERS;
+	if (g->nmembers && !g->members) return ODS_E_INVALID_FIELD;
+	for (size_t i = 0; i < g->nmembers; ++i) {
+		if ((e = check_name(g->members[i]))) return e;
+		for (size_t j = 0; j < i; ++j)
+			if (strcmp(g->members[i], g->members[j]) == 0) return ODS_E_DUPLICATE;
+	}
+	return check_uuid(g->uuid);
+}
+
 void ods_store_init(ods_store_t* s) { memset(s, 0, sizeof(*s)); }
 
 void ods_store_free(ods_store_t* s) {
+	for (size_t i = 0; i < s->ngroups; ++i) free(s->groups[i].members);
 	free(s->users);
+	free(s->groups);
 	ods_store_init(s);
 }
 
-/* skip is the record being replaced. */
-static bool uuid_used(const ods_store_t* s, const char* uuid, const ods_user_t* skip) {
+/* A uuid identifies one record across both kinds; skip_* is the record being replaced. */
+static bool uuid_used(const ods_store_t* s, const char* uuid, const ods_user_t* skip_u, const ods_group_t* skip_g) {
 	for (size_t i = 0; i < s->nusers; ++i)
-		if (&s->users[i] != skip && strcasecmp(s->users[i].uuid, uuid) == 0) return true;
+		if (&s->users[i] != skip_u && strcasecmp(s->users[i].uuid, uuid) == 0) return true;
+	for (size_t i = 0; i < s->ngroups; ++i)
+		if (&s->groups[i] != skip_g && strcasecmp(s->groups[i].uuid, uuid) == 0) return true;
 	return false;
 }
 
 static ods_user_t* find_user(const ods_store_t* s, const char* name) {
 	for (size_t i = 0; i < s->nusers; ++i)
 		if (strcmp(s->users[i].name, name) == 0) return &s->users[i];
+	return NULL;
+}
+
+static ods_group_t* find_group(const ods_store_t* s, const char* name) {
+	for (size_t i = 0; i < s->ngroups; ++i)
+		if (strcmp(s->groups[i].name, name) == 0) return &s->groups[i];
 	return NULL;
 }
 
@@ -89,7 +113,7 @@ static ods_err_t put_user(ods_store_t* s, const ods_user_t* u, bool replace) {
 	if (replace ? old == NULL : old != NULL) return replace ? ODS_E_NOT_FOUND : ODS_E_DUPLICATE;
 	for (size_t i = 0; i < s->nusers; ++i)
 		if (&s->users[i] != old && s->users[i].uid == u->uid) return ODS_E_DUPLICATE;
-	if (uuid_used(s, u->uuid, old)) return ODS_E_DUPLICATE;
+	if (uuid_used(s, u->uuid, old, NULL)) return ODS_E_DUPLICATE;
 	if (!old) {
 		if (s->nusers >= ODS_RECORDS_MAX) return ODS_E_FULL;
 		if (!ods_grow(NULL, (void**)&s->users, &s->cap_users, s->nusers, sizeof(*s->users), ODS_RECORDS_MAX)) return ODS_E_NOMEM;
@@ -99,14 +123,51 @@ static ods_err_t put_user(ods_store_t* s, const ods_user_t* u, bool replace) {
 	return ODS_OK;
 }
 
+static ods_err_t put_group(ods_store_t* s, const ods_group_t* g, bool replace) {
+	ods_err_t e = check_group(g);
+	if (e) return e;
+	ods_group_t* old = find_group(s, g->name);
+	if (replace ? old == NULL : old != NULL) return replace ? ODS_E_NOT_FOUND : ODS_E_DUPLICATE;
+	for (size_t i = 0; i < s->ngroups; ++i)
+		if (&s->groups[i] != old && s->groups[i].gid == g->gid) return ODS_E_DUPLICATE;
+	if (uuid_used(s, g->uuid, NULL, old)) return ODS_E_DUPLICATE;
+	char (*m)[ODS_NAME_SIZE] = NULL;
+	if (g->nmembers) {
+		m = malloc(g->nmembers * sizeof(*m));
+		if (!m) return ODS_E_NOMEM;
+		memcpy(m, g->members, g->nmembers * sizeof(*m));
+	}
+	if (!old) {
+		if (s->ngroups >= ODS_RECORDS_MAX) { free(m); return ODS_E_FULL; }
+		if (!ods_grow(NULL, (void**)&s->groups, &s->cap_groups, s->ngroups, sizeof(*s->groups), ODS_RECORDS_MAX)) { free(m); return ODS_E_NOMEM; }
+		old = &s->groups[s->ngroups++];
+	} else {
+		free(old->members);
+	}
+	*old = *g;
+	old->members = m;
+	return ODS_OK;
+}
+
 ods_err_t ods_store_add_user(ods_store_t* s, const ods_user_t* u) { return put_user(s, u, false); }
 ods_err_t ods_store_replace_user(ods_store_t* s, const ods_user_t* u) { return put_user(s, u, true); }
+ods_err_t ods_store_add_group(ods_store_t* s, const ods_group_t* g) { return put_group(s, g, false); }
+ods_err_t ods_store_replace_group(ods_store_t* s, const ods_group_t* g) { return put_group(s, g, true); }
 
 ods_err_t ods_store_remove_user(ods_store_t* s, const char* name) {
 	ods_user_t* u = find_user(s, name);
 	if (!u) return ODS_E_NOT_FOUND;
 	memmove(u, u + 1, (size_t)(s->users + s->nusers - (u + 1)) * sizeof(*u));
 	--s->nusers;
+	return ODS_OK;
+}
+
+ods_err_t ods_store_remove_group(ods_store_t* s, const char* name) {
+	ods_group_t* g = find_group(s, name);
+	if (!g) return ODS_E_NOT_FOUND;
+	free(g->members);
+	memmove(g, g + 1, (size_t)(s->groups + s->ngroups - (g + 1)) * sizeof(*g));
+	--s->ngroups;
 	return ODS_OK;
 }
 
@@ -122,11 +183,22 @@ ods_err_t ods_store_remove_user(ods_store_t* s, const char* name) {
 LOOKUP(ods_store_user_by_name, user, ods_user_t, const char*, strcmp(r->name, key) == 0)
 LOOKUP(ods_store_user_by_uid, user, ods_user_t, int32_t, r->uid == key)
 LOOKUP(ods_store_user_by_uuid, user, ods_user_t, const char*, strcasecmp(r->uuid, key) == 0)
+LOOKUP(ods_store_group_by_name, group, ods_group_t, const char*, strcmp(r->name, key) == 0)
+LOOKUP(ods_store_group_by_gid, group, ods_group_t, int32_t, r->gid == key)
+LOOKUP(ods_store_group_by_uuid, group, ods_group_t, const char*, strcasecmp(r->uuid, key) == 0)
 
 const ods_user_t* ods_store_next_user(const ods_store_t* s, size_t* cursor) {
 	while (*cursor < s->nusers) {
 		const ods_user_t* u = &s->users[(*cursor)++];
 		return u;
+	}
+	return NULL;
+}
+
+const ods_group_t* ods_store_next_group(const ods_store_t* s, size_t* cursor) {
+	while (*cursor < s->ngroups) {
+		const ods_group_t* g = &s->groups[(*cursor)++];
+		return g;
 	}
 	return NULL;
 }
