@@ -6,6 +6,7 @@ include_directories(
 
 add_darling_executable(opendirectoryd
 	src/main.c
+	src/rpc.c
 )
 
 install(TARGETS opendirectoryd DESTINATION libexec/darling/usr/libexec)

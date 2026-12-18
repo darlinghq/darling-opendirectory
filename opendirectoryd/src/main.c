@@ -30,6 +30,7 @@
 #include <uuid/uuid.h>
 
 #include "log.h"
+#include "rpc.h"
 
 #define GET_LOG(_name) os_log_t _name ## _get_log(void) { \
 		static dispatch_once_t once_token; \
@@ -264,26 +265,28 @@ static void handle_new_membership_connection(xpc_connection_t connection) {
 
 			const char* rpc_name = xpc_dictionary_get_string(object, OD_RPC_NAME);
 
-			if (!rpc_name) {
-				membership_log_error("no RPC procedure name in message: %@", object);
-				membership_reply_with_error(object, EINVAL);
-			}
-
 			membership_log_debug("RPC procedure call message: %@", object);
 
-			if (strcmp(rpc_name, "mbr_identifier_translate") == 0) {
-				rpc_mbr_identifier_translate(object);
-			} else if (strcmp(rpc_name, "mbr_check_service_membership") == 0) {
-				rpc_mbr_check_service_membership(object);
-			} else if (strcmp(rpc_name, "mbr_set_identifier_ttl") == 0) {
-				rpc_mbr_set_identifier_ttl(object);
-			} else if (strcmp(rpc_name, "mbr_check_membership") == 0) {
-				rpc_mbr_check_membership(object);
-			} else if (strcmp(rpc_name, "mbr_cache_flush") == 0) {
-				rpc_mbr_cache_flush(object);
-			} else {
-				membership_log_error("invalid RPC procedure name \"%s\" in message: %@", rpc_name, object);
-				membership_reply_with_error(object, EINVAL);
+			switch (odd_rpc_from_name(rpc_name)) {
+				case odd_rpc_mbr_identifier_translate:
+					rpc_mbr_identifier_translate(object);
+					break;
+				case odd_rpc_mbr_check_service_membership:
+					rpc_mbr_check_service_membership(object);
+					break;
+				case odd_rpc_mbr_set_identifier_ttl:
+					rpc_mbr_set_identifier_ttl(object);
+					break;
+				case odd_rpc_mbr_check_membership:
+					rpc_mbr_check_membership(object);
+					break;
+				case odd_rpc_mbr_cache_flush:
+					rpc_mbr_cache_flush(object);
+					break;
+				case odd_rpc_unknown:
+					membership_log_error("missing or invalid RPC procedure name \"%s\" in message: %@", rpc_name ? rpc_name : "", object);
+					membership_reply_with_error(object, EINVAL);
+					break;
 			}
 		} else if (type == XPC_TYPE_ERROR) {
 			if (object == XPC_ERROR_CONNECTION_INVALID) {
