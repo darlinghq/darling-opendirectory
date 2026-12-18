@@ -73,8 +73,8 @@ const ods_group_t* ods_store_group_by_uuid(const ods_store_t*, const char*);
 const ods_user_t* ods_store_next_user(const ods_store_t*, size_t* cursor);
 const ods_group_t* ods_store_next_group(const ods_store_t*, size_t* cursor);
 
-/* basegid first, then visible directory groups and flat-file groups listing `user`, no duplicates.
+/* base (NULL: no base slot, no base dedupe) first, then visible directory groups and flat-file groups listing `user`, no duplicates.
  * Writes at most cap entries; *count is the true total. After the base gid the list is ascending (as uint32). */
-ods_err_t ods_store_grouplist(const ods_store_t*, const char* user, int32_t basegid, int32_t* out, size_t cap, size_t* count);
+ods_err_t ods_store_grouplist(const ods_store_t*, const char* user, const uint32_t* base, int32_t* out, size_t cap, size_t* count);
 
 #endif

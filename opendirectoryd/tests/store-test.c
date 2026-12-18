@@ -30,6 +30,30 @@ static ods_group_t group(const char* name, int32_t gid, const char* uuid, char (
 	return g;
 }
 
+static const uint32_t B20 = 20, B5 = 5;
+
+/* With no base there is no base slot and no base dedupe: a flat gid of 4294967295 (and 20) survive. */
+static void grouplist_no_base(void) {
+	ods_store_t s;
+	ods_flat_t f;
+	ods_store_init(&s);
+	ods_flat_init(&f);
+	ods_store_set_flat(&s, &f);
+	const char gr[] = "big:*:-1:bob\nstaff:*:20:bob\n";
+	CHECK_ERR(ODS_OK, ods_flat_parse_group(&f, gr, sizeof(gr) - 1));
+	int32_t out[4];
+	size_t n = 0;
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "bob", NULL, out, 4, &n));
+	CHECK(n == 2 && out[0] == 20 && (uint32_t)out[1] == 4294967295u);
+	const uint32_t big = 4294967295u;
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "bob", &big, out, 4, &n));
+	CHECK(n == 2 && (uint32_t)out[0] == big && out[1] == 20);
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "nobody", NULL, out, 4, &n));
+	CHECK(n == 0);
+	ods_store_free(&s);
+	ods_flat_free(&f);
+}
+
 static void validation_users(void) {
 	ods_store_t s;
 	ods_store_init(&s);
@@ -398,7 +422,7 @@ static void grouplist(void) {
 
 	int32_t out[16];
 	size_t n = 0;
-	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", 20, out, 16, &n));
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", &B20, out, 16, &n));
 	/* base 20 first; dir 700, 1020; flat wheel 0, admin 80, hidden 90; flat staff 20 deduped */
 	CHECK(n == 6);
 	CHECK(out[0] == 20);
@@ -411,37 +435,37 @@ static void grouplist(void) {
 	int32_t small[6] = {-7, -7, -7, -7, -7, -7};
 	int32_t guard[2] = {-9, -9};
 	size_t c2 = 0;
-	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", 20, small, 3, &c2));
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", &B20, small, 3, &c2));
 	CHECK(c2 == 6 && small[0] == 20 && small[1] == out[1] && small[2] == out[2]);
 	CHECK(small[3] == -7);
-	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", 20, small, 6, &c2));
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", &B20, small, 6, &c2));
 	CHECK(c2 == 6 && memcmp(small, out, 3 * sizeof(int32_t)) == 0);
-	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", 20, NULL, 0, &c2));
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", &B20, NULL, 0, &c2));
 	CHECK(c2 == 6);
-	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", 20, guard, 1, &c2));
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", &B20, guard, 1, &c2));
 	CHECK(guard[0] == 20 && guard[1] == -9 && c2 == 6);
-	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", 20, out, 5, &n));
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", &B20, out, 5, &n));
 	CHECK(n == 6);
 
 	/* "staff:*:20:root, alice ,bob" lists alice after trimming */
-	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", 5, out, 16, &n));
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", &B5, out, 16, &n));
 	CHECK(n == 7 && out[0] == 5 && has(out, n, 20));
 
 	/* user in nothing: just the base gid; names match whole tokens only */
-	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "ali", 20, out, 16, &n));
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "ali", &B20, out, 16, &n));
 	CHECK(n == 1 && out[0] == 20);
-	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "bob", 5, out, 16, &n));
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "bob", &B5, out, 16, &n));
 	CHECK(n == 2 && out[0] == 5 && out[1] == 20);
 
 	/* base gid equal to a listed group is not repeated */
-	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "bob", 20, out, 16, &n));
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "bob", &B20, out, 16, &n));
 	CHECK(n == 1);
 
 	/* flat only, then directory only */
 	ods_store_set_flat(&s, NULL);
-	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", 20, out, 16, &n));
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", &B20, out, 16, &n));
 	CHECK(n == 4 && has(out, n, 703));
-	CHECK_ERR(ODS_E_INVALID_NAME, ods_store_grouplist(&s, "a/b", 20, out, 16, &n));
+	CHECK_ERR(ODS_E_INVALID_NAME, ods_store_grouplist(&s, "a/b", &B20, out, 16, &n));
 	ods_store_free(&s);
 	ods_flat_free(&f);
 }
@@ -458,7 +482,7 @@ static void grouplist_failed(void) {
 	CHECK_ERR(ODS_E_NOMEM, ods_flat_parse_group(&f, gr, sizeof(gr) - 1));
 	int32_t out[2];
 	size_t n = 0;
-	CHECK_ERR(ODS_E_UNAVAILABLE, ods_store_grouplist(&s, "alice", 20, out, 2, &n));
+	CHECK_ERR(ODS_E_UNAVAILABLE, ods_store_grouplist(&s, "alice", &B20, out, 2, &n));
 	ods_store_free(&s);
 	ods_flat_free(&f);
 }
@@ -474,6 +498,7 @@ int main(void) {
 	atoi_collisions();
 	store_flat_failure();
 	grouplist();
+	grouplist_no_base();
 	grouplist_failed();
 	return finish("store-test");
 }
