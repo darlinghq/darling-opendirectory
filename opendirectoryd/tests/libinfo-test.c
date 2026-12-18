@@ -17,6 +17,7 @@ static const char* const UUID_STR[] = {
 };
 static const unsigned char UUID_BYTES_A[16] = { 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11 };
 static const unsigned char UUID_BYTES_CAROL[16] = { 0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89 };
+static const unsigned char UUID_BYTES_LONE[16] = { 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10 };
 static const unsigned char UUID_BYTES_MISSING[16] = { 0xAB, 0xCD, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 };
 
 typedef struct {
@@ -103,6 +104,13 @@ static si_item_t* lookup_user(const ods_store_t* s, xpc_object_t req) {
 	return it;
 }
 
+static si_item_t* lookup_group(const ods_store_t* s, xpc_object_t req) {
+	xpc_object_t reply = ask(s, req);
+	si_item_t* it = ds_decode_item(reply, _extract_group);
+	xpc_release(reply);
+	return it;
+}
+
 static xpc_object_t by_name(const char* proc, const char* name) {
 	xpc_object_t r = request(proc);
 	xpc_dictionary_set_string(r, "name", name);
@@ -135,6 +143,18 @@ static void expect_user(si_item_t* it, const char* name, uint32_t uid, uint32_t 
 	test_item_free(it);
 }
 
+static void expect_group(si_item_t* it, const char* name, uint32_t gid, const char* const* members, size_t n) {
+	CHECK(it != NULL);
+	if (!it) return;
+	CHECK(it->cat == CATEGORY_GROUP);
+	CHECK(strcmp(it->gr.gr_name, name) == 0 && strcmp(it->gr.gr_passwd, "*") == 0 && it->gr.gr_gid == gid);
+	size_t got = 0;
+	while (it->gr.gr_mem && it->gr.gr_mem[got]) ++got;
+	CHECK(got == n);
+	for (size_t i = 0; i < n && i < got; ++i) CHECK(strcmp(it->gr.gr_mem[i], members[i]) == 0);
+	test_item_free(it);
+}
+
 static void user_lookups(void) {
 	fixture_t f;
 	fixture_init(&f);
@@ -158,6 +178,29 @@ static void user_lookups(void) {
 	fixture_free(&f);
 }
 
+static void group_lookups(void) {
+	fixture_t f;
+	fixture_init(&f);
+	const char* eng[] = { "alice", "bob" };
+	expect_group(lookup_group(&f.store, by_name("getgrnam", "eng")), "eng", 700, eng, 2);
+	expect_group(lookup_group(&f.store, by_name("getgrnam", "lone")), "lone", 703, NULL, 0);
+	CHECK(lookup_group(&f.store, by_name("getgrnam", "nope")) == NULL);
+	CHECK(lookup_group(&f.store, by_name("getgrnam", "flatgrp")) == NULL);
+	CHECK(lookup_group(&f.store, by_name("getgrnam", "wheel")) == NULL); /* hidden by name */
+	expect_group(lookup_group(&f.store, by_id("getgrgid", "gid", 700)), "eng", 700, eng, 2);
+	CHECK(lookup_group(&f.store, by_id("getgrgid", "gid", 702)) == NULL);
+	CHECK(lookup_group(&f.store, by_id("getgrgid", "gid", 4242)) == NULL);
+	unsigned char u5[16];
+	memset(u5, 0x55, sizeof(u5));
+	expect_group(lookup_group(&f.store, by_uuid("getgruuid", u5)), "eng", 700, eng, 2);
+	CHECK(lookup_group(&f.store, by_uuid("getgruuid", UUID_BYTES_MISSING)) == NULL);
+	expect_group(lookup_group(&f.store, by_uuid("getgruuid", UUID_BYTES_LONE)), "lone", 703, NULL, 0);
+	unsigned char u7[16];
+	memset(u7, 0x77, sizeof(u7));
+	CHECK(lookup_group(&f.store, by_uuid("getgruuid", u7)) == NULL);
+	fixture_free(&f);
+}
+
 static size_t enumerate(const ods_store_t* s, const char* proc, od_extract_t ex, si_item_t*** items) {
 	xpc_object_t reply = ask(s, request(proc));
 	size_t n = ds_decode_list(reply, ex, items);
@@ -175,16 +218,24 @@ static void enumeration(void) {
 	for (size_t i = 0; i < n && i < 3; ++i) CHECK(strcmp(items[i]->pw.pw_name, want[i]) == 0);
 	for (size_t i = 0; i < n; ++i) test_item_free(items[i]);
 	free(items);
+	n = enumerate(&f.store, "getgrent", _extract_group, &items);
+	CHECK(n == 3);
+	const char* gwant[] = { "eng", "ops", "lone" };
+	for (size_t i = 0; i < n && i < 3; ++i) CHECK(strcmp(items[i]->gr.gr_name, gwant[i]) == 0);
+	for (size_t i = 0; i < n; ++i) test_item_free(items[i]);
+	free(items);
 	fixture_free(&f);
 
 	ods_store_t empty;
 	ods_store_init(&empty);
 	CHECK(enumerate(&empty, "getpwent", _extract_user, &items) == 0 && items == NULL);
+	CHECK(enumerate(&empty, "getgrent", _extract_group, &items) == 0 && items == NULL);
 	ods_store_free(&empty);
 }
 
 int main(void) {
 	user_lookups();
+	group_lookups();
 	enumeration();
 	CHECK(xpc_live_objects() == 0); /* every request and reply was released */
 	return finish("libinfo-test");

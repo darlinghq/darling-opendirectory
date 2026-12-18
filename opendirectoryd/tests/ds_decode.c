@@ -314,6 +314,132 @@ _extract_user(si_mod_t *si, xpc_object_t reply, __unused const void *ignored, ui
 	return NULL;
 }
 
+/*
+ * group schema
+ *
+ *				name	: string
+ *				gid		: uint32
+ * optional		members	: array of string
+ *
+ */
+
+static si_item_t *
+_extract_group_array(si_mod_t *si, xpc_object_t reply, uint64_t valid_global, uint64_t valid_cat)
+{
+	si_item_t *item;
+	struct group tmp;
+	int i = 0;
+	int arraycount = xpc_array_get_count(reply);
+
+	if ((arraycount < 2) || (arraycount > 3)) return NULL;
+
+	memset(&tmp, 0, sizeof(tmp));
+
+	if (0 != _extract_string_from_xpc_array_index(reply, i++, (const char **)&tmp.gr_name)) return NULL;
+	if (0 != _extract_uint32_from_xpc_array_index(reply, i++, (uint32_t *)&tmp.gr_gid)) return NULL;
+
+	if (arraycount == 3)
+	{
+		if (0 != _extract_string_list_from_xpc_array_index(reply, i++, NULL, (char ***)&tmp.gr_mem)) return NULL;
+	}
+
+	/* default value */
+	tmp.gr_passwd = (char *)"*";
+
+	item = (si_item_t *) LI_ils_create("L4488ss4*", (unsigned long)si, CATEGORY_GROUP, 1, valid_global, valid_cat, tmp.gr_name, tmp.gr_passwd, tmp.gr_gid, tmp.gr_mem);
+
+	free(tmp.gr_mem);
+
+	return item;
+}
+
+struct _extract_group_dict_ctx { struct group *tmp; int *status; int *parts; };
+#define tmp (*c->tmp)
+#define status (*c->status)
+#define parts (*c->parts)
+static bool
+_extract_group_dict_applier(void *ctx, const char *key, xpc_object_t value)
+{
+	struct _extract_group_dict_ctx *c = ctx;
+		if (key == NULL) return true;
+		else if (!strcmp(key, "gr_name"))
+		{
+			status |= _extract_string_from_xpc_object(value, (const char **)&tmp.gr_name);
+			if (status == 0) parts--;
+		}
+		else if (!strcmp(key, "gr_passwd"))
+		{
+			status |= _extract_string_from_xpc_object(value, (const char **)&tmp.gr_passwd);
+			/* no parts check - this value is optional */
+		}
+		else if (!strcmp(key, "gr_gid"))
+		{
+			status |= _extract_uint32_from_xpc_object(value, (uint32_t *)&tmp.gr_gid);
+			if (status == 0) parts--;
+		}
+		else if (!strcmp(key, "gr_mem"))
+		{
+			status |= _extract_string_list_from_xpc_array(value, NULL, (char ***)&tmp.gr_mem);
+			/* no parts check - this value is optional */
+		}
+		return true;
+}
+#undef tmp
+#undef status
+#undef parts
+
+static si_item_t *
+_extract_group_dict(si_mod_t *si, xpc_object_t reply, uint64_t valid_global, uint64_t valid_cat)
+{
+	si_item_t *item;
+	struct group tmp;
+	int status = 0;
+	int parts = 2;
+
+	tmp.gr_name = (char *)"";
+	tmp.gr_passwd = (char *)"*";
+	tmp.gr_gid = (gid_t)0;
+	tmp.gr_mem = NULL;
+
+	{ struct _extract_group_dict_ctx ctx = { &tmp, &status, &parts }; xpc_dictionary_apply_f(reply, _extract_group_dict_applier, &ctx); }
+
+	if ((status != 0) || (parts != 0))
+	{
+		free(tmp.gr_mem);
+		return NULL;
+	}
+
+	item = (si_item_t *) LI_ils_create("L4488ss4*", (unsigned long)si, CATEGORY_GROUP, 1, valid_global, valid_cat, tmp.gr_name, tmp.gr_passwd, tmp.gr_gid, tmp.gr_mem);
+
+	free(tmp.gr_mem);
+
+	return item;
+}
+
+si_item_t *
+_extract_group(si_mod_t *si, xpc_object_t reply, __unused const void *ignored, uint64_t valid_global, uint64_t valid_cat)
+{
+	xpc_type_t type;
+
+	if (si == NULL) return NULL;
+	if (reply == NULL) return NULL;
+
+	type = xpc_get_type(reply);
+	if (type == XPC_TYPE_ARRAY) return _extract_group_array(si, reply, valid_global, valid_cat);
+	else if (type == XPC_TYPE_DICTIONARY) return _extract_group_dict(si, reply, valid_global, valid_cat);
+
+	return NULL;
+}
+
+/*
+ * netgroup schema
+ *
+ *				host	: string
+ *				user	: string
+ *				domain	: string
+ *
+ */
+
 /* ---- reply handling of _ds_list, _ds_item, ds_grouplist and getgrouplist_internal (edited) ----
  * Each body is the Libinfo code that runs after the RPC returns; the RPC, validation and
  * si_list plumbing around it is dropped, and the reply is passed in. */

@@ -81,6 +81,23 @@ static int set_user(xpc_object_t d, const ods_user_t* u) {
 	return 1;
 }
 
+static int set_group(xpc_object_t d, const ods_group_t* g) {
+	xpc_object_t mem = xpc_array_create(NULL, 0);
+	if (!mem) return 0;
+	for (size_t i = 0; i < g->nmembers; ++i) {
+		xpc_object_t s = xpc_string_create(g->members[i]);
+		if (!s) { xpc_release(mem); return 0; }
+		xpc_array_append_value(mem, s);
+		xpc_release(s);
+	}
+	xpc_dictionary_set_string(d, "gr_name", g->name);
+	xpc_dictionary_set_string(d, "gr_passwd", "*");
+	xpc_dictionary_set_int64(d, "gr_gid", (int64_t)(uint32_t)g->gid);
+	xpc_dictionary_set_value(d, "gr_mem", mem);
+	xpc_release(mem);
+	return 1;
+}
+
 static xpc_object_t user_reply(const ods_user_t* u) {
 	if (!u) return not_found();
 	xpc_object_t r = ok_reply();
@@ -88,17 +105,24 @@ static xpc_object_t user_reply(const ods_user_t* u) {
 	return r;
 }
 
-static xpc_object_t list_reply(const ods_store_t* s) {
+static xpc_object_t group_reply(const ods_group_t* g) {
+	if (!g) return not_found();
+	xpc_object_t r = ok_reply();
+	if (r && !set_group(r, g)) { xpc_release(r); return NULL; }
+	return r;
+}
+
+static xpc_object_t list_reply(const ods_store_t* s, int groups) {
 	if (s->flat && s->flat->failed) return not_found();
 	xpc_object_t r = ok_reply(), arr = xpc_array_create(NULL, 0);
 	if (!r || !arr) goto fail;
 	size_t cur = 0;
 	for (;;) {
-		const ods_user_t* rec = ods_store_next_user(s, &cur);
+		const void* rec = groups ? (const void*)ods_store_next_group(s, &cur) : (const void*)ods_store_next_user(s, &cur);
 		if (!rec) break;
 		xpc_object_t d = xpc_dictionary_create(NULL, NULL, 0);
 		if (!d) goto fail;
-		int ok = set_user(d, rec);
+		int ok = groups ? set_group(d, rec) : set_user(d, rec);
 		if (ok) xpc_array_append_value(arr, d);
 		xpc_release(d);
 		if (!ok) goto fail;
@@ -122,6 +146,10 @@ xpc_object_t odd_libinfo_reply(const ods_store_t* s, xpc_object_t req) {
 	if (!strcmp(proc, "getpwnam")) return (name = req_string(req, "name")) ? user_reply(ods_store_user_by_name(s, name)) : not_found();
 	if (!strcmp(proc, "getpwuid")) return req_id(req, "uid", &id) ? user_reply(ods_store_user_by_uid(s, id)) : not_found();
 	if (!strcmp(proc, "getpwuuid")) return req_uuid(req, "uuid", uuid) ? user_reply(ods_store_user_by_uuid(s, uuid)) : not_found();
-	if (!strcmp(proc, "getpwent")) return list_reply(s);
+	if (!strcmp(proc, "getpwent")) return list_reply(s, 0);
+	if (!strcmp(proc, "getgrnam")) return (name = req_string(req, "name")) ? group_reply(ods_store_group_by_name(s, name)) : not_found();
+	if (!strcmp(proc, "getgrgid")) return req_id(req, "gid", &id) ? group_reply(ods_store_group_by_gid(s, id)) : not_found();
+	if (!strcmp(proc, "getgruuid")) return req_uuid(req, "uuid", uuid) ? group_reply(ods_store_group_by_uuid(s, uuid)) : not_found();
+	if (!strcmp(proc, "getgrent")) return list_reply(s, 1);
 	return not_found();
 }
