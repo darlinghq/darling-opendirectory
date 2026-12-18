@@ -3,4 +3,20 @@ lookup.subproj/file_module.c (Darling's src/external/Libinfo, pin 0f5de34).
 Upstream: Apple Inc., Apple Public Source License 2.0; the original header is kept.
 Used to split flat-file account lines exactly as Libinfo's file module does.
 
+tests/ds_decode.c: decoders extracted from Darling's src/external/Libinfo lookup.subproj/ds_module.c (pin 0f5de34),
+Apple Inc., Apple Public Source License 2.0; the original header is kept. Test-only. Verbatim: the _extract_*
+helpers (ds_module.c:502-653), _extract_user/_array/_dict and _extract_group/_array/_dict (:655-885) and
+the loop of libinfo.c getgrouplist_internal (:726-756). Edits, all mechanical:
+- _extract_user and _extract_group lose `static` (the tests call them).
+- No Blocks runtime on the host: the two xpc_array_apply blocks in the string-list helpers became for loops;
+  the xpc_dictionary_apply block bodies in _extract_user_dict and _extract_group_dict moved verbatim into
+  C functions (_extract_*_dict_applier) called through the test shim's xpc_dictionary_apply_f, with
+  `tmp`, `status` and `parts` as macros over a context struct; the __block qualifiers were dropped.
+- LI_ils_create is a macro for test_ils_create (tests/ds_decode_glue.c), which copies the item into plain memory.
+- ds_decode_item, ds_decode_list, ds_decode_grouplist and libinfo_merge_grouplist hold the code that runs
+  after the RPC in _ds_item (:380-399), _ds_list (:348-377), ds_grouplist (:1785-1804) and
+  getgrouplist_internal (libinfo.c:702-756): the RPC, validation and si_list plumbing is dropped, the
+  reply is a parameter, and the grouplist merge reads a plain struct instead of si_grouplist_t.
+- Pragmas silence -Wsign-compare, -Wunused-function and the `#pragma mark` lines; struct passwd and
+  struct group are the macOS layouts (tests/ds_decode.h), as glibc's lack pw_change, pw_class, pw_expire.
 tests/xpc-shim/xpc/xpc.h, tests/xpc_shim.c: written for this repo (GPL as the rest); not derived from libxpc.
