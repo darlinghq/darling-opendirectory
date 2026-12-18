@@ -362,6 +362,107 @@ static void store_flat_failure(void) {
 	ods_flat_free(&f);
 }
 
+
+static int has(const int32_t* l, size_t n, int32_t v) {
+	for (size_t i = 0; i < n; ++i) if (l[i] == v) return 1;
+	return 0;
+}
+
+static void grouplist(void) {
+	ods_store_t s;
+	ods_flat_t f;
+	ods_store_init(&s);
+	ods_flat_init(&f);
+	ods_store_set_flat(&s, &f);
+
+	const char gr[] =
+		"wheel:*:0:root,alice\n"
+		"staff:*:20:root, alice ,bob\n"
+		"admin:*:80:alice\n"
+		"alicex:*:81:alice2,xalice\n"
+		"hidden:*:90:alice\n"
+		"admin2:*:80:alice\n";
+	ods_flat_parse_group(&f, gr, sizeof(gr) - 1);
+
+	char am[1][ODS_NAME_SIZE] = {"alice"};
+	ods_group_t g1 = group("dirgrp", 700, UUID_A, am, 1);
+	ods_group_t g2 = group("dup", 20 + 1000, UUID_B, am, 1);
+	ods_group_t g3 = group("other", 702, UUID_C, NULL, 0);
+	ods_group_t g4 = group("hidden", 703, UUID_D, am, 1); /* collides by name with flat "hidden" */
+	CHECK_ERR(ODS_OK, ods_store_add_group(&s, &g1));
+	CHECK_ERR(ODS_OK, ods_store_add_group(&s, &g2));
+	CHECK_ERR(ODS_OK, ods_store_add_group(&s, &g3));
+	ods_flat_clear(&f);
+	CHECK_ERR(ODS_OK, ods_store_add_group(&s, &g4));
+	ods_flat_parse_group(&f, gr, sizeof(gr) - 1);
+
+	int32_t out[16];
+	size_t n = 0;
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", 20, out, 16, &n));
+	/* base 20 first; dir 700, 1020; flat wheel 0, admin 80, hidden 90; flat staff 20 deduped */
+	CHECK(n == 6);
+	CHECK(out[0] == 20);
+	CHECK(has(out, n, 700) && has(out, n, 1020) && has(out, n, 0) && has(out, n, 80) && has(out, n, 90));
+	CHECK(!has(out, n, 703) && !has(out, n, 702) && !has(out, n, 81));
+	for (size_t i = 0; i < n; ++i)
+		for (size_t j = i + 1; j < n; ++j) CHECK(out[i] != out[j]);
+
+	/* capacity smaller than the result: true count, no overrun */
+	int32_t small[6] = {-7, -7, -7, -7, -7, -7};
+	int32_t guard[2] = {-9, -9};
+	size_t c2 = 0;
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", 20, small, 3, &c2));
+	CHECK(c2 == 6 && small[0] == 20 && small[1] == out[1] && small[2] == out[2]);
+	CHECK(small[3] == -7);
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", 20, small, 6, &c2));
+	CHECK(c2 == 6 && memcmp(small, out, 3 * sizeof(int32_t)) == 0);
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", 20, NULL, 0, &c2));
+	CHECK(c2 == 6);
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", 20, guard, 1, &c2));
+	CHECK(guard[0] == 20 && guard[1] == -9 && c2 == 6);
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", 20, out, 5, &n));
+	CHECK(n == 6);
+
+	/* "staff:*:20:root, alice ,bob" lists alice after trimming */
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", 5, out, 16, &n));
+	CHECK(n == 7 && out[0] == 5 && has(out, n, 20));
+
+	/* user in nothing: just the base gid; names match whole tokens only */
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "ali", 20, out, 16, &n));
+	CHECK(n == 1 && out[0] == 20);
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "bob", 5, out, 16, &n));
+	CHECK(n == 2 && out[0] == 5 && out[1] == 20);
+
+	/* base gid equal to a listed group is not repeated */
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "bob", 20, out, 16, &n));
+	CHECK(n == 1);
+
+	/* flat only, then directory only */
+	ods_store_set_flat(&s, NULL);
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, "alice", 20, out, 16, &n));
+	CHECK(n == 4 && has(out, n, 703));
+	CHECK_ERR(ODS_E_INVALID_NAME, ods_store_grouplist(&s, "a/b", 20, out, 16, &n));
+	ods_store_free(&s);
+	ods_flat_free(&f);
+}
+
+/* getgrouplist must not answer from a half-loaded flat set. */
+static void grouplist_failed(void) {
+	ods_store_t s;
+	ods_flat_t f;
+	ods_store_init(&s);
+	ods_flat_init(&f);
+	ods_store_set_flat(&s, &f);
+	f.realloc_fn = always_fails;
+	const char gr[] = "wheel:*:0:alice\n";
+	CHECK_ERR(ODS_E_NOMEM, ods_flat_parse_group(&f, gr, sizeof(gr) - 1));
+	int32_t out[2];
+	size_t n = 0;
+	CHECK_ERR(ODS_E_UNAVAILABLE, ods_store_grouplist(&s, "alice", 20, out, 2, &n));
+	ods_store_free(&s);
+	ods_flat_free(&f);
+}
+
 int main(void) {
 	validation_users();
 	validation_groups();
@@ -372,5 +473,7 @@ int main(void) {
 	collisions();
 	atoi_collisions();
 	store_flat_failure();
+	grouplist();
+	grouplist_failed();
 	return finish("store-test");
 }

@@ -217,3 +217,32 @@ const ods_group_t* ods_store_next_group(const ods_store_t* s, size_t* cursor) {
 	}
 	return NULL;
 }
+
+ods_err_t ods_store_grouplist(const ods_store_t* s, const char* user, int32_t basegid, int32_t* out, size_t cap, size_t* count) {
+	ods_err_t e = flat_ready(s);
+	if (e) return e;
+	if ((e = check_name(user))) return e;
+	/* Sized by the data, never by the caller's capacity. */
+	size_t max = 1 + s->ngroups + (s->flat ? s->flat->ngroups : 0);
+	uint32_t* all = malloc(max * sizeof(*all));
+	if (!all) return ODS_E_NOMEM;
+	size_t n = 1;
+	all[0] = (uint32_t)basegid;
+	for (size_t i = 0; i < s->ngroups; ++i) {
+		const ods_group_t* g = &s->groups[i];
+		if (group_hidden(s, g)) continue;
+		for (size_t j = 0; j < g->nmembers; ++j)
+			if (strcmp(g->members[j], user) == 0) { all[n++] = (uint32_t)g->gid; break; }
+	}
+	for (size_t i = 0; s->flat && i < s->flat->ngroups; ++i)
+		if (ods_flat_members_has(s->flat->groups[i].members, s->flat->groups[i].nmembers, user)) all[n++] = s->flat->groups[i].gid;
+	/* Base first, then the rest sorted without duplicates. */
+	qsort(all + 1, n - 1, sizeof(*all), ods_cmp_u32);
+	size_t w = 1;
+	for (size_t i = 1; i < n; ++i)
+		if (all[i] != all[0] && (w == 1 || all[i] != all[w - 1])) all[w++] = all[i];
+	for (size_t i = 0; i < w && i < cap; ++i) out[i] = (int32_t)all[i];
+	*count = w;
+	free(all);
+	return ODS_OK;
+}
