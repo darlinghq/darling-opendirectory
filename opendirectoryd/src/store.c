@@ -85,6 +85,11 @@ void ods_store_free(ods_store_t* s) {
 	ods_store_init(s);
 }
 
+void ods_store_set_flat(ods_store_t* s, const ods_flat_t* f) { s->flat = f; }
+
+static bool user_hidden(const ods_store_t* s, const ods_user_t* u) { return s->flat && ods_flat_has_user(s->flat, u->name, u->uid); }
+static bool group_hidden(const ods_store_t* s, const ods_group_t* g) { return s->flat && ods_flat_has_group(s->flat, g->name, g->gid); }
+
 /* A uuid identifies one record across both kinds; skip_* is the record being replaced. */
 static bool uuid_used(const ods_store_t* s, const char* uuid, const ods_user_t* skip_u, const ods_group_t* skip_g) {
 	for (size_t i = 0; i < s->nusers; ++i)
@@ -106,11 +111,15 @@ static ods_group_t* find_group(const ods_store_t* s, const char* name) {
 	return NULL;
 }
 
+static ods_err_t flat_ready(const ods_store_t* s) { return s->flat && s->flat->failed ? ODS_E_UNAVAILABLE : ODS_OK; }
+
 static ods_err_t put_user(ods_store_t* s, const ods_user_t* u, bool replace) {
-	ods_err_t e = check_user(u);
+	ods_err_t e = flat_ready(s);
 	if (e) return e;
+	if ((e = check_user(u))) return e;
 	ods_user_t* old = find_user(s, u->name);
 	if (replace ? old == NULL : old != NULL) return replace ? ODS_E_NOT_FOUND : ODS_E_DUPLICATE;
+	if (user_hidden(s, u)) return ODS_E_COLLISION;
 	for (size_t i = 0; i < s->nusers; ++i)
 		if (&s->users[i] != old && s->users[i].uid == u->uid) return ODS_E_DUPLICATE;
 	if (uuid_used(s, u->uuid, old, NULL)) return ODS_E_DUPLICATE;
@@ -124,10 +133,12 @@ static ods_err_t put_user(ods_store_t* s, const ods_user_t* u, bool replace) {
 }
 
 static ods_err_t put_group(ods_store_t* s, const ods_group_t* g, bool replace) {
-	ods_err_t e = check_group(g);
+	ods_err_t e = flat_ready(s);
 	if (e) return e;
+	if ((e = check_group(g))) return e;
 	ods_group_t* old = find_group(s, g->name);
 	if (replace ? old == NULL : old != NULL) return replace ? ODS_E_NOT_FOUND : ODS_E_DUPLICATE;
+	if (group_hidden(s, g)) return ODS_E_COLLISION;
 	for (size_t i = 0; i < s->ngroups; ++i)
 		if (&s->groups[i] != old && s->groups[i].gid == g->gid) return ODS_E_DUPLICATE;
 	if (uuid_used(s, g->uuid, NULL, old)) return ODS_E_DUPLICATE;
@@ -155,6 +166,8 @@ ods_err_t ods_store_add_group(ods_store_t* s, const ods_group_t* g) { return put
 ods_err_t ods_store_replace_group(ods_store_t* s, const ods_group_t* g) { return put_group(s, g, true); }
 
 ods_err_t ods_store_remove_user(ods_store_t* s, const char* name) {
+	ods_err_t e = flat_ready(s);
+	if (e) return e;
 	ods_user_t* u = find_user(s, name);
 	if (!u) return ODS_E_NOT_FOUND;
 	memmove(u, u + 1, (size_t)(s->users + s->nusers - (u + 1)) * sizeof(*u));
@@ -163,6 +176,8 @@ ods_err_t ods_store_remove_user(ods_store_t* s, const char* name) {
 }
 
 ods_err_t ods_store_remove_group(ods_store_t* s, const char* name) {
+	ods_err_t e = flat_ready(s);
+	if (e) return e;
 	ods_group_t* g = find_group(s, name);
 	if (!g) return ODS_E_NOT_FOUND;
 	free(g->members);
@@ -175,7 +190,7 @@ ods_err_t ods_store_remove_group(ods_store_t* s, const char* name) {
 	const T* fn(const ods_store_t* s, arg_t key) { \
 		for (size_t i = 0; i < s->n##kind##s; ++i) { \
 			const T* r = &s->kind##s[i]; \
-			if (match) return r; \
+			if (match && !kind##_hidden(s, r)) return r; \
 		} \
 		return NULL; \
 	}
@@ -190,7 +205,7 @@ LOOKUP(ods_store_group_by_uuid, group, ods_group_t, const char*, strcasecmp(r->u
 const ods_user_t* ods_store_next_user(const ods_store_t* s, size_t* cursor) {
 	while (*cursor < s->nusers) {
 		const ods_user_t* u = &s->users[(*cursor)++];
-		return u;
+		if (!user_hidden(s, u)) return u;
 	}
 	return NULL;
 }
@@ -198,7 +213,7 @@ const ods_user_t* ods_store_next_user(const ods_store_t* s, size_t* cursor) {
 const ods_group_t* ods_store_next_group(const ods_store_t* s, size_t* cursor) {
 	while (*cursor < s->ngroups) {
 		const ods_group_t* g = &s->groups[(*cursor)++];
-		return g;
+		if (!group_hidden(s, g)) return g;
 	}
 	return NULL;
 }

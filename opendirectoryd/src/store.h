@@ -47,10 +47,12 @@ typedef struct {
 	size_t nusers, cap_users;
 	ods_group_t* groups;
 	size_t ngroups, cap_groups;
+	const ods_flat_t* flat; /* not owned; may change between calls; NULL means empty */
 } ods_store_t;
 
 void ods_store_init(ods_store_t*);
 void ods_store_free(ods_store_t*);
+void ods_store_set_flat(ods_store_t*, const ods_flat_t*);
 
 /* Returned pointers are valid until the next add/replace/remove/free. Hidden records are never returned. */
 ods_err_t ods_store_add_user(ods_store_t*, const ods_user_t*);

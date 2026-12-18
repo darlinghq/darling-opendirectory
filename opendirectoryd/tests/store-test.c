@@ -224,6 +224,144 @@ static void groups_and_replace(void) {
 	ods_store_free(&s);
 }
 
+
+static void collisions(void) {
+	ods_store_t s;
+	ods_flat_t f;
+	ods_store_init(&s);
+	ods_flat_init(&f);
+	ods_store_set_flat(&s, &f);
+
+	ods_user_t a = user("alice", 501, UUID_A), b = user("bob", 502, UUID_B), c = user("carol", 503, UUID_C);
+	CHECK_ERR(ODS_OK, ods_store_add_user(&s, &a));
+	CHECK_ERR(ODS_OK, ods_store_add_user(&s, &b));
+	CHECK_ERR(ODS_OK, ods_store_add_user(&s, &c));
+	char m[1][ODS_NAME_SIZE] = {"alice"};
+	ods_group_t g1 = group("team", 700, UUID_D, m, 1);
+	CHECK_ERR(ODS_OK, ods_store_add_group(&s, &g1));
+
+	/* by name, by id; flat files win */
+	const char pw[] = "alice:*:900:20:A:/h:/bin/sh\nzed:*:502:20:Z:/h:/bin/sh\n";
+	ods_flat_parse_passwd(&f, pw, sizeof(pw) - 1);
+	CHECK(ods_store_user_by_name(&s, "alice") == NULL);
+	CHECK(ods_store_user_by_uid(&s, 501) == NULL);
+	CHECK(ods_store_user_by_uuid(&s, UUID_A) == NULL);
+	CHECK(ods_store_user_by_name(&s, "bob") == NULL);
+	CHECK(ods_store_user_by_uid(&s, 502) == NULL);
+	CHECK(ods_store_user_by_name(&s, "carol") != NULL);
+	size_t cur = 0, seen = 0;
+	const ods_user_t* u;
+	while ((u = ods_store_next_user(&s, &cur))) { CHECK(strcmp(u->name, "carol") == 0); ++seen; }
+	CHECK(seen == 1);
+
+	/* creation refuses a collision with an explicit error */
+	ods_user_t n = user("zed", 800, "55555555-5555-5555-5555-555555555555");
+	CHECK_ERR(ODS_E_COLLISION, ods_store_add_user(&s, &n));
+	n = user("newbie", 901, "55555555-5555-5555-5555-555555555555");
+	CHECK_ERR(ODS_OK, ods_store_add_user(&s, &n));
+	ods_user_t r = user("carol", 502, UUID_C);
+	CHECK_ERR(ODS_E_COLLISION, ods_store_replace_user(&s, &r));
+
+	/* flat uid vs directory gid is not a collision */
+	const char gr[] = "team:*:555:\nwheel:*:0:root,alice\n";
+	ods_flat_parse_group(&f, gr, sizeof(gr) - 1);
+	CHECK(ods_store_group_by_name(&s, "team") == NULL);
+	CHECK(ods_store_group_by_gid(&s, 700) == NULL);
+	cur = 0;
+	CHECK(ods_store_next_group(&s, &cur) == NULL);
+	ods_group_t g2 = group("wheel", 800, "66666666-6666-6666-6666-666666666666", m, 0);
+	CHECK_ERR(ODS_E_COLLISION, ods_store_add_group(&s, &g2));
+	g2 = group("fresh", 555, "66666666-6666-6666-6666-666666666666", m, 0);
+	CHECK_ERR(ODS_E_COLLISION, ods_store_add_group(&s, &g2));
+	g2 = group("fresh", 556, "66666666-6666-6666-6666-666666666666", m, 0);
+	CHECK_ERR(ODS_OK, ods_store_add_group(&s, &g2));
+
+	/* hidden records still occupy their ids */
+	ods_user_t dup = user("dave", 501, "77777777-7777-7777-7777-777777777777");
+	CHECK_ERR(ODS_E_DUPLICATE, ods_store_add_user(&s, &dup));
+
+	/* the collision goes away: records reappear */
+	ods_flat_clear(&f);
+	CHECK(ods_store_user_by_name(&s, "alice") != NULL);
+	CHECK(ods_store_user_by_uid(&s, 502) != NULL);
+	CHECK(ods_store_group_by_name(&s, "team") != NULL);
+	cur = 0;
+	seen = 0;
+	while (ods_store_next_user(&s, &cur)) ++seen;
+	CHECK(seen == 4);
+
+	/* and only the one that stopped colliding comes back */
+	const char pw2[] = "alice:*:900:20:A:/h:/bin/sh\n";
+	ods_flat_parse_passwd(&f, pw2, sizeof(pw2) - 1);
+	CHECK(ods_store_user_by_name(&s, "alice") == NULL && ods_store_user_by_name(&s, "bob") != NULL);
+
+	ods_store_set_flat(&s, NULL);
+	CHECK(ods_store_user_by_name(&s, "alice") != NULL);
+	ods_store_free(&s);
+	ods_flat_free(&f);
+}
+
+static void atoi_collisions(void) {
+	ods_store_t s;
+	ods_flat_t f;
+	ods_store_init(&s);
+	ods_flat_init(&f);
+	ods_store_set_flat(&s, &f);
+	const char pw[] = "plus:*:+601:1:x:/:/bin/sh\nsp :*: 602 :1:x:/:/bin/sh\n";
+	CHECK_ERR(ODS_OK, ods_flat_parse_passwd(&f, pw, sizeof(pw) - 1));
+	ods_user_t u = user("a", 601, UUID_A);
+	CHECK_ERR(ODS_E_COLLISION, ods_store_add_user(&s, &u));
+	u = user("sp", 700, UUID_A);
+	CHECK_ERR(ODS_E_COLLISION, ods_store_add_user(&s, &u));
+	u = user("b", 602, UUID_A);
+	CHECK_ERR(ODS_E_COLLISION, ods_store_add_user(&s, &u));
+	u = user("c", 603, UUID_A);
+	CHECK_ERR(ODS_OK, ods_store_add_user(&s, &u));
+	ods_store_free(&s);
+	ods_flat_free(&f);
+}
+
+static void* always_fails(void* p, size_t n) {
+	(void)p;
+	(void)n;
+	return NULL;
+}
+
+/* A failed flat-file load must hide directory records and refuse writes until it is reloaded. */
+static void store_flat_failure(void) {
+	ods_store_t s;
+	ods_flat_t f;
+	ods_store_init(&s);
+	ods_flat_init(&f);
+	ods_store_set_flat(&s, &f);
+	ods_user_t u = user("dir", 500, UUID_A);
+	CHECK_ERR(ODS_OK, ods_store_add_user(&s, &u));
+	ods_group_t dg = group("dirgrp", 7, UUID_D, NULL, 0);
+	CHECK_ERR(ODS_OK, ods_store_add_group(&s, &dg));
+	f.realloc_fn = always_fails;
+	const char pw[] = "a:*:1:1:x:/:/bin/sh\n";
+	CHECK_ERR(ODS_E_NOMEM, ods_flat_parse_passwd(&f, pw, sizeof(pw) - 1));
+	CHECK(ods_store_user_by_name(&s, "dir") == NULL);
+	size_t c = 0;
+	CHECK(ods_store_next_user(&s, &c) == NULL);
+	ods_user_t v = user("new", 501, UUID_B);
+	CHECK_ERR(ODS_E_UNAVAILABLE, ods_store_add_user(&s, &v));
+	CHECK_ERR(ODS_E_UNAVAILABLE, ods_store_replace_user(&s, &u));
+	CHECK_ERR(ODS_E_UNAVAILABLE, ods_store_remove_user(&s, "dir"));
+	ods_group_t g = group("grp", 5, UUID_C, NULL, 0);
+	CHECK_ERR(ODS_E_UNAVAILABLE, ods_store_add_group(&s, &g));
+	CHECK(ods_store_group_by_name(&s, "dirgrp") == NULL);
+	c = 0;
+	CHECK(ods_store_next_group(&s, &c) == NULL);
+	ods_flat_clear(&f);
+	f.realloc_fn = NULL;
+	CHECK_ERR(ODS_OK, ods_flat_parse_passwd(&f, pw, sizeof(pw) - 1));
+	CHECK(ods_store_user_by_name(&s, "dir") != NULL && ods_store_group_by_name(&s, "dirgrp") != NULL);
+	CHECK_ERR(ODS_OK, ods_store_add_user(&s, &v));
+	ods_store_free(&s);
+	ods_flat_free(&f);
+}
+
 int main(void) {
 	validation_users();
 	validation_groups();
@@ -231,5 +369,8 @@ int main(void) {
 	store_limit_groups();
 	duplicates_and_replace();
 	groups_and_replace();
+	collisions();
+	atoi_collisions();
+	store_flat_failure();
 	return finish("store-test");
 }
