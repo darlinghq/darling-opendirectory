@@ -1,0 +1,56 @@
+/**
+ * This file is part of Darling.
+ *
+ * Copyright (C) 2026 Darling developers
+ *
+ * Darling is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * Darling is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef OPENDIRECTORYD_STORE_H
+#define OPENDIRECTORYD_STORE_H
+
+#include "flat.h"
+
+#define ODS_STR_SIZE 1024
+#define ODS_UUID_SIZE 37
+#define ODS_RECORDS_MAX 4096 /* per kind */
+
+typedef struct {
+	char name[ODS_NAME_SIZE];
+	int32_t uid, gid;
+	char realname[ODS_STR_SIZE], home[ODS_STR_SIZE], shell[ODS_STR_SIZE];
+	char uuid[ODS_UUID_SIZE];
+} ods_user_t;
+
+typedef struct {
+	ods_user_t* users;
+	size_t nusers, cap_users;
+} ods_store_t;
+
+void ods_store_init(ods_store_t*);
+void ods_store_free(ods_store_t*);
+
+/* Returned pointers are valid until the next add/replace/remove/free. Hidden records are never returned. */
+ods_err_t ods_store_add_user(ods_store_t*, const ods_user_t*);
+ods_err_t ods_store_replace_user(ods_store_t*, const ods_user_t*); /* matched by name */
+ods_err_t ods_store_remove_user(ods_store_t*, const char* name);
+
+const ods_user_t* ods_store_user_by_name(const ods_store_t*, const char*);
+const ods_user_t* ods_store_user_by_uid(const ods_store_t*, int32_t);
+const ods_user_t* ods_store_user_by_uuid(const ods_store_t*, const char*);
+
+/* Enumerate in insertion order: start with *cursor = 0, stop on NULL. */
+const ods_user_t* ods_store_next_user(const ods_store_t*, size_t* cursor);
+
+#endif
