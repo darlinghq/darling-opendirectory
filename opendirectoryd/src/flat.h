@@ -42,6 +42,14 @@ typedef struct {
 	struct { char name[ODS_NAME_SIZE]; uint32_t gid; char *members; size_t nmembers; } *groups; /* members: NUL-separated */
 	size_t ngroups, cap_groups;
 	size_t malformed;
+	/* sorted lookup copies, rebuilt by every parse and clear; each has its own count */
+	char **user_names, **group_names;
+	uint32_t *user_ids, *group_ids;
+	size_t nuser_idx, ngroup_idx;
+	/* After an allocation failure the set is emptied and `failed` stays set until ods_flat_clear:
+	 * the store then refuses writes and hides every directory record (fail closed). */
+	int failed;
+	void* (*realloc_fn)(void*, size_t); /* NULL means realloc; a test hook for allocation failure */
 } ods_flat_t;
 
 void ods_flat_init(ods_flat_t*);
@@ -51,7 +59,14 @@ void ods_flat_free(ods_flat_t*);
 ods_err_t ods_flat_parse_passwd(ods_flat_t*, const char* text, size_t len);
 ods_err_t ods_flat_parse_group(ods_flat_t*, const char* text, size_t len);
 
-/* Grow an array by doubling up to max (re == NULL means realloc). */
+/* Lookups are binary searches; a failed set answers true for everything (fail closed). */
+bool ods_flat_has_user(const ods_flat_t*, const char* name, int32_t uid);
+bool ods_flat_has_group(const ods_flat_t*, const char* name, int32_t gid);
+/* members is the NUL-separated list of a flat group entry. */
+bool ods_flat_members_has(const char* members, size_t n, const char* name);
+
+/* Shared helpers: grow an array by doubling up to max (re == NULL means realloc); compare uint32. */
 bool ods_grow(void* (*re)(void*, size_t), void** arr, size_t* cap, size_t n, size_t elem, size_t max);
+int ods_cmp_u32(const void*, const void*);
 
 #endif

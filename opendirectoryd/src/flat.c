@@ -26,16 +26,76 @@
 
 void ods_flat_init(ods_flat_t* f) { memset(f, 0, sizeof(*f)); }
 
-void ods_flat_clear(ods_flat_t* f) {
+static void flat_free_indexes(ods_flat_t* f) {
+	free(f->user_names);
+	free(f->group_names);
+	free(f->user_ids);
+	free(f->group_ids);
+	f->user_names = f->group_names = NULL;
+	f->user_ids = f->group_ids = NULL;
+	f->nuser_idx = f->ngroup_idx = 0;
+}
+
+static void flat_reset(ods_flat_t* f) {
 	for (size_t i = 0; i < f->ngroups; ++i) free(f->groups[i].members);
 	f->nusers = f->ngroups = f->malformed = 0;
+	flat_free_indexes(f);
 }
+
+void ods_flat_clear(ods_flat_t* f) {
+	flat_reset(f);
+	f->failed = 0;
+}
+
+static ods_err_t flat_fail(ods_flat_t* f, ods_err_t e) {
+	flat_reset(f);
+	f->failed = 1;
+	return e;
+}
+
+static void* flat_realloc(const ods_flat_t* f, void* p, size_t n) { return f->realloc_fn ? f->realloc_fn(p, n) : realloc(p, n); }
 
 void ods_flat_free(ods_flat_t* f) {
 	ods_flat_clear(f);
 	free(f->users);
 	free(f->groups);
 	ods_flat_init(f);
+}
+
+static int cmp_name(const void* a, const void* b) { return strcmp(*(const char* const*)a, *(const char* const*)b); }
+int ods_cmp_u32(const void* a, const void* b) {
+	uint32_t x = *(const uint32_t*)a, y = *(const uint32_t*)b;
+	return x < y ? -1 : x > y;
+}
+
+/* Sorted copies make every collision check a binary search. */
+static ods_err_t flat_index(ods_flat_t* f) {
+	flat_free_indexes(f);
+	if (f->nusers) {
+		f->user_names = flat_realloc(f, NULL, f->nusers * sizeof(*f->user_names));
+		f->user_ids = flat_realloc(f, NULL, f->nusers * sizeof(*f->user_ids));
+		if (!f->user_names || !f->user_ids) return ODS_E_NOMEM;
+		f->nuser_idx = f->nusers;
+		for (size_t i = 0; i < f->nusers; ++i) {
+			f->user_names[i] = f->users[i].name;
+			f->user_ids[i] = f->users[i].uid;
+		}
+		qsort(f->user_names, f->nusers, sizeof(*f->user_names), cmp_name);
+		qsort(f->user_ids, f->nusers, sizeof(*f->user_ids), ods_cmp_u32);
+	}
+	if (f->ngroups) {
+		f->group_names = flat_realloc(f, NULL, f->ngroups * sizeof(*f->group_names));
+		f->group_ids = flat_realloc(f, NULL, f->ngroups * sizeof(*f->group_ids));
+		if (!f->group_names || !f->group_ids) return ODS_E_NOMEM;
+		f->ngroup_idx = f->ngroups;
+		for (size_t i = 0; i < f->ngroups; ++i) {
+			f->group_names[i] = f->groups[i].name;
+			f->group_ids[i] = f->groups[i].gid;
+		}
+		qsort(f->group_names, f->ngroups, sizeof(*f->group_names), cmp_name);
+		qsort(f->group_ids, f->ngroups, sizeof(*f->group_ids), ods_cmp_u32);
+	}
+	return ODS_OK;
 }
 
 bool ods_grow(void* (*re)(void*, size_t), void** arr, size_t* cap, size_t n, size_t elem, size_t max) {
@@ -66,7 +126,7 @@ static int passwd_line(ods_flat_t* f, char* l) {
 	char** t = _fsi_tokenize(l, ":", 1, &nt);
 	int r = LINE_BAD;
 	if (t && (nt == 7 || nt == 10) && fsi_tokens_count(t) == (size_t)nt) {
-		if (!ods_grow(NULL, (void**)&f->users, &f->cap_users, f->nusers, sizeof(f->users[0]), ODS_FLAT_MAX)) {
+		if (!ods_grow(f->realloc_fn, (void**)&f->users, &f->cap_users, f->nusers, sizeof(f->users[0]), ODS_FLAT_MAX)) {
 			r = f->nusers >= ODS_FLAT_MAX ? LINE_BAD : LINE_NOMEM;
 		} else {
 			flat_name(f->users[f->nusers].name, t[0]);
@@ -86,14 +146,14 @@ static int group_line(ods_flat_t* f, char* l) {
 	if (!t || nt != 4 || fsi_tokens_count(t) != 4) goto out;
 	m = _fsi_tokenize(t[3], ",", 1, &nm);
 	if (nm && (!m || fsi_tokens_count(m) != (size_t)nm)) { r = LINE_NOMEM; goto out; }
-	if (!ods_grow(NULL, (void**)&f->groups, &f->cap_groups, f->ngroups, sizeof(f->groups[0]), ODS_FLAT_MAX)) {
+	if (!ods_grow(f->realloc_fn, (void**)&f->groups, &f->cap_groups, f->ngroups, sizeof(f->groups[0]), ODS_FLAT_MAX)) {
 		r = f->ngroups >= ODS_FLAT_MAX ? LINE_BAD : LINE_NOMEM;
 		goto out;
 	}
 	size_t total = 0, cnt = 0;
 	for (int i = 0; i < nm; ++i)
 		if (m[i][0]) { total += strlen(m[i]) + 1; ++cnt; }
-	char* buf = malloc(total + 1);
+	char* buf = flat_realloc(f, NULL, total + 1);
 	if (!buf) { r = LINE_NOMEM; goto out; }
 	char* p = buf;
 	for (int i = 0; i < nm; ++i)
@@ -122,6 +182,7 @@ static int parse_line(ods_flat_t* f, const char* l, size_t n, int (*fn)(ods_flat
 }
 
 static ods_err_t parse_text(ods_flat_t* f, const char* text, size_t len, int (*fn)(ods_flat_t*, char*)) {
+	if (f->failed) return ODS_E_UNAVAILABLE;
 	size_t pos = 0;
 	while (pos < len) {
 		const char* nl = memchr(text + pos, '\n', len - pos);
@@ -133,14 +194,38 @@ static ods_err_t parse_text(ods_flat_t* f, const char* text, size_t len, int (*f
 		do {
 			size_t c = n > ODS_LINE_MAX ? ODS_LINE_MAX : n;
 			int r = parse_line(f, l, c, fn);
-			if (r == LINE_NOMEM) return ODS_E_NOMEM;
+			if (r == LINE_NOMEM) return flat_fail(f, ODS_E_NOMEM);
 			if (r == LINE_BAD) ++f->malformed;
 			l += c;
 			n -= c;
 		} while (n);
 	}
-	return ODS_OK;
+	ods_err_t e = flat_index(f);
+	return e ? flat_fail(f, e) : ODS_OK;
 }
 
 ods_err_t ods_flat_parse_passwd(ods_flat_t* f, const char* text, size_t len) { return parse_text(f, text, len, passwd_line); }
 ods_err_t ods_flat_parse_group(ods_flat_t* f, const char* text, size_t len) { return parse_text(f, text, len, group_line); }
+
+static bool flat_has_name(char* const* names, size_t n, const char* name) {
+	return n && bsearch(&name, names, n, sizeof(*names), cmp_name);
+}
+
+static bool flat_has_id(const uint32_t* ids, size_t n, int32_t id) {
+	uint32_t key = (uint32_t)id;
+	return n && bsearch(&key, ids, n, sizeof(*ids), ods_cmp_u32);
+}
+
+bool ods_flat_has_user(const ods_flat_t* f, const char* name, int32_t uid) {
+	return f->failed || flat_has_name(f->user_names, f->nuser_idx, name) || flat_has_id(f->user_ids, f->nuser_idx, uid);
+}
+
+bool ods_flat_has_group(const ods_flat_t* f, const char* name, int32_t gid) {
+	return f->failed || flat_has_name(f->group_names, f->ngroup_idx, name) || flat_has_id(f->group_ids, f->ngroup_idx, gid);
+}
+
+bool ods_flat_members_has(const char* members, size_t n, const char* name) {
+	for (size_t i = 0; i < n; ++i, members += strlen(members) + 1)
+		if (strcmp(members, name) == 0) return true;
+	return false;
+}

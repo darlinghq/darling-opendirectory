@@ -113,8 +113,60 @@ static void flat_caps(void) {
 	ods_flat_free(&f);
 }
 
+static void flat_lookups(void) {
+	ods_flat_t f;
+	ods_flat_init(&f);
+	const char pw[] = "root:*:0:0:x:/:/bin/sh\nnobody:*:-2:-2:x:/:/bin/sh\n";
+	const char gr[] = "wheel:*:0:root, alice ,\n";
+	CHECK_ERR(ODS_OK, ods_flat_parse_passwd(&f, pw, sizeof(pw) - 1));
+	CHECK_ERR(ODS_OK, ods_flat_parse_group(&f, gr, sizeof(gr) - 1));
+	CHECK(ods_flat_has_user(&f, "root", 999) && ods_flat_has_user(&f, "zzz", 0));
+	CHECK(ods_flat_has_user(&f, "zzz", -2) && !ods_flat_has_user(&f, "zzz", 1));
+	CHECK(ods_flat_has_group(&f, "wheel", 5) && ods_flat_has_group(&f, "x", 0) && !ods_flat_has_group(&f, "x", 5));
+	CHECK(ods_flat_members_has(f.groups[0].members, f.groups[0].nmembers, "alice"));
+	CHECK(ods_flat_members_has(f.groups[0].members, f.groups[0].nmembers, "root"));
+	CHECK(!ods_flat_members_has(f.groups[0].members, f.groups[0].nmembers, "ali"));
+	ods_flat_free(&f);
+}
+
+static int fail_at, alloc_calls;
+
+static void* flaky_realloc(void* p, size_t n) {
+	if (++alloc_calls == fail_at) return NULL;
+	return realloc(p, n);
+}
+
+/* An allocation failure at any point must leave the set failed, empty and fail closed. */
+static void flat_alloc_failure(void) {
+	char* t = many_lines("u%zu:*:%zu:1:x:/:/bin/sh\n", 30);
+	for (fail_at = 1; fail_at <= 8; ++fail_at) {
+		ods_flat_t f;
+		ods_flat_init(&f);
+		f.realloc_fn = flaky_realloc;
+		alloc_calls = 0;
+		const char first[] = "a:*:1:1:x:/:/bin/sh\n";
+		ods_err_t e = ods_flat_parse_passwd(&f, first, sizeof(first) - 1);
+		if (e == ODS_OK) e = ods_flat_parse_passwd(&f, t, strlen(t));
+		if (e == ODS_OK) { /* the failing call number was not reached */
+			CHECK(!f.failed && f.nuser_idx == f.nusers);
+		} else {
+			CHECK(e == ODS_E_NOMEM && f.failed && f.nusers == 0 && f.nuser_idx == 0);
+			CHECK(ods_flat_has_user(&f, "anything", 12345));
+			CHECK_ERR(ODS_E_UNAVAILABLE, ods_flat_parse_passwd(&f, first, sizeof(first) - 1));
+			ods_flat_clear(&f);
+			f.realloc_fn = NULL;
+			CHECK_ERR(ODS_OK, ods_flat_parse_passwd(&f, first, sizeof(first) - 1));
+			CHECK(!f.failed && ods_flat_has_user(&f, "a", 99) && !ods_flat_has_user(&f, "b", 99));
+		}
+		ods_flat_free(&f);
+	}
+	free(t);
+}
+
 int main(void) {
 	flat_parsing();
 	flat_caps();
+	flat_lookups();
+	flat_alloc_failure();
 	return finish("flat-test");
 }
