@@ -1,0 +1,4 @@
+opendirectoryd/src/fsi_tokenize.c: _fsi_tokenize copied unmodified from Libinfo
+lookup.subproj/file_module.c (Darling's src/external/Libinfo, pin 0f5de34).
+Upstream: Apple Inc., Apple Public Source License 2.0; the original header is kept.
+Used to split flat-file account lines exactly as Libinfo's file module does.
