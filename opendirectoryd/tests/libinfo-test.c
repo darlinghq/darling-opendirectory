@@ -233,10 +233,193 @@ static void enumeration(void) {
 	ods_store_free(&empty);
 }
 
+typedef struct { si_item_t* item; int32_t groups[8]; uint32_t n; int rc; } gl_t;
+
+static gl_t grouplist(const ods_store_t* s, const char* name, int64_t ngroups, int basegid, uint32_t capacity) {
+	gl_t r;
+	memset(&r, 0, sizeof(r));
+	xpc_object_t req = request("getgrouplist");
+	xpc_dictionary_set_string(req, "name", name);
+	xpc_dictionary_set_int64(req, "ngroups", ngroups);
+	xpc_object_t reply = ask(s, req);
+	r.item = ds_decode_grouplist(reply, name);
+	if (r.item) {
+		CHECK(r.item->gl_datalen == 4 * (size_t)r.item->gl_count); /* the decoder reads count entries from len bytes */
+		r.n = capacity;
+		r.rc = libinfo_merge_grouplist(r.item, basegid, r.groups, &r.n);
+	}
+	xpc_release(reply);
+	return r;
+}
+
+static void grouplists(void) {
+	fixture_t f;
+	fixture_init(&f);
+	/* alice: eng 700, ops 701 (directory), flatgrp 300 (flat); wheel 702 is hidden. */
+	gl_t g = grouplist(&f.store, "alice", 20, 20, 8);
+	CHECK(g.item && g.item->gl_count == 3);
+	CHECK(g.rc == 0 && g.n == 4 && g.groups[0] == 20 && g.groups[1] == 300 && g.groups[2] == 700 && g.groups[3] == 701);
+	test_item_free(g.item);
+	/* Libinfo's base gid equal to a listed gid is deduplicated by Libinfo. */
+	g = grouplist(&f.store, "alice", 20, 700, 8);
+	CHECK(g.rc == 0 && g.n == 3 && g.groups[0] == 700 && g.groups[1] == 300 && g.groups[2] == 701);
+	test_item_free(g.item);
+	/* A request capacity below the true count: the reply is still complete and Libinfo reports -1. */
+	g = grouplist(&f.store, "alice", 1, 20, 2);
+	CHECK(g.item && g.item->gl_count == 3 && g.rc == -1 && g.n == 2);
+	test_item_free(g.item);
+	g = grouplist(&f.store, "alice", 0, 20, 8);
+	CHECK(g.item && g.item->gl_count == 3);
+	test_item_free(g.item);
+	g = grouplist(&f.store, "alice", 0x7fffffffffffffffLL, 20, 8); /* never sized by ngroups */
+	CHECK(g.item && g.item->gl_count == 3);
+	test_item_free(g.item);
+	/* A flat gid of 4294967295 ("-1" in the file too) and Libinfo's own base 20 are all kept. */
+	g = grouplist(&f.store, "bob", 20, 20, 8);
+	CHECK(g.item && g.item->gl_count == 3 && g.rc == 0 && g.n == 3);
+	CHECK(g.n == 3 && g.groups[0] == 20 && g.groups[1] == 700 && (uint32_t)g.groups[2] == 4294967295u);
+	test_item_free(g.item);
+	/* A flat-only user gets the directory-independent flat groups too (the merge). */
+	g = grouplist(&f.store, "flatuser", 20, 100, 8);
+	CHECK(g.item && g.item->gl_count == 1 && g.item->gl_gid[0] == 300);
+	test_item_free(g.item);
+	/* No group anywhere: not found, so the file module answers. */
+	g = grouplist(&f.store, "carol", 20, 21, 8);
+	CHECK(g.item == NULL);
+	g = grouplist(&f.store, "nobody-here", 20, 99, 8);
+	CHECK(g.item == NULL);
+	fixture_free(&f);
+}
+
+static void expect_not_found(const ods_store_t* s, xpc_object_t req) {
+	xpc_object_t reply = ask(s, req);
+	CHECK(xpc_dictionary_get_int64(reply, OD_RPC_ERROR) != 0);
+	CHECK(ds_decode_item(reply, _extract_user) == NULL);
+	CHECK(ds_decode_item(reply, _extract_group) == NULL);
+	CHECK(ds_decode_grouplist(reply, "x") == NULL);
+	si_item_t** items;
+	CHECK(ds_decode_list(reply, _extract_user, &items) == 0);
+	xpc_release(reply);
+}
+
+static void other_procedures(void) {
+	fixture_t f;
+	fixture_init(&f);
+	const char* others[] = { "getservbyname", "getnetgrnam", "getaliasbyname", "getfsent", "initgroups", "GETPWNAM", "", "getpwnam " };
+	for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); ++i) expect_not_found(&f.store, by_name(others[i], "alice"));
+	fixture_free(&f);
+}
+
+static void malformed(void) {
+	fixture_t f;
+	fixture_init(&f);
+	const ods_store_t* s = &f.store;
+	expect_not_found(s, request(NULL)); /* no procedure name */
+	expect_not_found(s, request("getpwnam")); /* no name */
+	expect_not_found(s, request("getpwuid"));
+	expect_not_found(s, request("getgrouplist"));
+	expect_not_found(s, request("getpwuuid"));
+	xpc_object_t r = request(OD_RPC_NAME);
+	xpc_dictionary_set_int64(r, OD_RPC_NAME, 5); /* procedure name of the wrong type */
+	expect_not_found(s, r);
+	r = request("getpwnam");
+	xpc_dictionary_set_int64(r, "name", 501);
+	expect_not_found(s, r);
+	r = request("getgrnam");
+	xpc_object_t arr = xpc_array_create(NULL, 0);
+	xpc_dictionary_set_value(r, "name", arr);
+	xpc_release(arr);
+	expect_not_found(s, r);
+	r = request("getpwuid");
+	xpc_dictionary_set_string(r, "uid", "501");
+	expect_not_found(s, r);
+	expect_not_found(s, by_id("getpwuid", "uid", -1));
+	expect_not_found(s, by_id("getpwuid", "uid", 4294967296LL));
+	expect_not_found(s, by_id("getgrgid", "gid", -700));
+	r = request("getgrgid");
+	xpc_dictionary_set_uuid(r, "gid", UUID_BYTES_A);
+	expect_not_found(s, r);
+	r = request("getpwuuid");
+	xpc_dictionary_set_string(r, "uuid", UUID_STR[0]);
+	expect_not_found(s, r);
+	r = request("getgruuid");
+	xpc_dictionary_set_int64(r, "uuid", 1);
+	expect_not_found(s, r);
+	r = request("getgrouplist");
+	xpc_dictionary_set_string(r, "name", "alice"); /* no ngroups */
+	expect_not_found(s, r);
+	r = request("getgrouplist");
+	xpc_dictionary_set_string(r, "name", "alice");
+	xpc_dictionary_set_string(r, "ngroups", "20");
+	expect_not_found(s, r);
+	r = request("getgrouplist");
+	xpc_dictionary_set_int64(r, "name", 7);
+	xpc_dictionary_set_int64(r, "ngroups", 20);
+	expect_not_found(s, r);
+	char longname[3000];
+	memset(longname, 'a', sizeof(longname) - 1);
+	longname[sizeof(longname) - 1] = 0;
+	expect_not_found(s, by_name("getpwnam", longname));
+	r = request("getgrouplist");
+	xpc_dictionary_set_string(r, "name", longname);
+	xpc_dictionary_set_int64(r, "ngroups", 20);
+	expect_not_found(s, r);
+	xpc_object_t notdict = xpc_string_create("getpwnam");
+	xpc_object_t reply = odd_libinfo_reply(s, notdict);
+	CHECK(reply && xpc_dictionary_get_int64(reply, OD_RPC_ERROR) != 0);
+	xpc_release(reply);
+	xpc_release(notdict);
+	reply = odd_libinfo_reply(s, NULL);
+	CHECK(reply && xpc_dictionary_get_int64(reply, OD_RPC_ERROR) != 0);
+	xpc_release(reply);
+	fixture_free(&f);
+}
+
+static void* always_fails(void* p, size_t n) {
+	(void)p;
+	(void)n;
+	return NULL;
+}
+
+static void flat_failure(void) {
+	fixture_t f;
+	fixture_init(&f);
+	ods_flat_clear(&f.flat);
+	f.flat.realloc_fn = always_fails;
+	const char pw[] = "x:*:1:1:x:/:/bin/sh\n";
+	CHECK_ERR(ODS_E_NOMEM, ods_flat_parse_passwd(&f.flat, pw, sizeof(pw) - 1));
+	CHECK(f.flat.failed);
+	const ods_store_t* s = &f.store;
+	expect_not_found(s, by_name("getpwnam", "alice"));
+	expect_not_found(s, by_id("getpwuid", "uid", 501));
+	expect_not_found(s, by_uuid("getpwuuid", UUID_BYTES_A));
+	expect_not_found(s, by_name("getgrnam", "eng"));
+	expect_not_found(s, by_id("getgrgid", "gid", 700));
+	unsigned char u5[16];
+	memset(u5, 0x55, sizeof(u5));
+	expect_not_found(s, by_uuid("getgruuid", u5));
+	expect_not_found(s, request("getpwent"));
+	expect_not_found(s, request("getgrent"));
+	xpc_object_t r = request("getgrouplist");
+	xpc_dictionary_set_string(r, "name", "alice");
+	xpc_dictionary_set_int64(r, "ngroups", 20);
+	expect_not_found(s, r);
+	/* After a reload the same requests are answered again. */
+	ods_flat_clear(&f.flat);
+	f.flat.realloc_fn = NULL;
+	CHECK_ERR(ODS_OK, ods_flat_parse_passwd(&f.flat, pw, sizeof(pw) - 1));
+	expect_user(lookup_user(s, by_name("getpwnam", "alice")), "alice", 501, 20, "Alice A");
+	fixture_free(&f);
+}
+
 int main(void) {
 	user_lookups();
 	group_lookups();
 	enumeration();
+	grouplists();
+	other_procedures();
+	malformed();
+	flat_failure();
 	CHECK(xpc_live_objects() == 0); /* every request and reply was released */
 	return finish("libinfo-test");
 }

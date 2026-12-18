@@ -485,3 +485,66 @@ ds_decode_item(xpc_object_t result, od_extract_t extract)
 
 	return item;
 }
+
+si_item_t *
+ds_decode_grouplist(xpc_object_t reply, const char *name)
+{
+	si_mod_t *si = (si_mod_t *)1;
+	si_item_t *item = NULL;
+
+	if (reply != NULL) {
+		size_t gidptrsz;
+		const gid_t *gidptr = xpc_dictionary_get_data(reply, "groups", &gidptrsz);
+		uint32_t count = 0;
+		uint64_t va = 0, vb = 0;
+
+		/* see what we were sent */
+		if (0 == _extract_uint32_from_xpc_dict(reply, "count", &count))
+		{
+			if (count != 0)
+			{
+				item = (si_item_t *)LI_ils_create("L4488s4@", (unsigned long)si, CATEGORY_GROUPLIST, 1, va, vb, name, count,
+												  gidptrsz, gidptr);
+			}
+		}
+	}
+
+	return item;
+}
+
+int
+libinfo_merge_grouplist(const si_item_t *item, int basegid, int32_t *groups_, uint32_t *ngroups)
+{
+	int i, j, x, g, add, max;
+	gid_t *groups = (gid_t *)groups_;
+	struct { int gl_count; gid_t *gl_gid; } gl_ = { (int)item->gl_count, (gid_t *)item->gl_gid }, *gl = &gl_;
+
+	max = (*ngroups);
+	*ngroups = 0;
+	if (max <= 0) return 0;
+
+	groups[0] = basegid;
+	*ngroups = 1;
+
+	x = 1;
+
+	for (i = 0; i < gl->gl_count; i++)
+	{
+		g = gl->gl_gid[i];
+		add = 1;
+		for (j = 0; j < x; j++) {
+			if (groups[j] == g) {
+				add = 0;
+				break;
+			}
+		}
+		if (add == 0) continue;
+
+		if (x >= max) return -1;
+		groups[x] = g;
+		x++;
+		*ngroups = x;
+	}
+
+	return 0;
+}

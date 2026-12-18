@@ -136,6 +136,29 @@ fail:
 	return NULL;
 }
 
+/* Libinfo adds its own basegid (libinfo.c:726), so the reply carries only the groups found. */
+static xpc_object_t grouplist_reply(const ods_store_t* s, xpc_object_t req) {
+	const char* name = req_string(req, "name");
+	int64_t ngroups;
+	if (!name || !req_int64(req, "ngroups", &ngroups)) return not_found();
+	size_t total = 0;
+	if (ods_store_grouplist(s, name, NULL, NULL, 0, &total) != ODS_OK || total == 0) return not_found();
+	int32_t* all = malloc(total * sizeof(*all));
+	if (!all) return NULL;
+	size_t again = 0;
+	if (ods_store_grouplist(s, name, NULL, all, total, &again) != ODS_OK || again != total) {
+		free(all);
+		return not_found();
+	}
+	xpc_object_t r = ok_reply();
+	if (r) {
+		xpc_dictionary_set_int64(r, "count", (int64_t)total);
+		xpc_dictionary_set_data(r, "groups", all, total * sizeof(*all));
+	}
+	free(all);
+	return r;
+}
+
 xpc_object_t odd_libinfo_reply(const ods_store_t* s, xpc_object_t req) {
 	if (!req || xpc_get_type(req) != XPC_TYPE_DICTIONARY) return not_found();
 	const char* proc = req_string(req, OD_RPC_NAME);
@@ -151,5 +174,6 @@ xpc_object_t odd_libinfo_reply(const ods_store_t* s, xpc_object_t req) {
 	if (!strcmp(proc, "getgrgid")) return req_id(req, "gid", &id) ? group_reply(ods_store_group_by_gid(s, id)) : not_found();
 	if (!strcmp(proc, "getgruuid")) return req_uuid(req, "uuid", uuid) ? group_reply(ods_store_group_by_uuid(s, uuid)) : not_found();
 	if (!strcmp(proc, "getgrent")) return list_reply(s, 1);
+	if (!strcmp(proc, "getgrouplist")) return grouplist_reply(s, req);
 	return not_found();
 }
