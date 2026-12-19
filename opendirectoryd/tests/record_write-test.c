@@ -1,5 +1,5 @@
 // Host test for src/record_write.c. Run from the repository root:
-//   cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -I opendirectoryd/src opendirectoryd/tests/record_write-test.c opendirectoryd/src/record_write.c opendirectoryd/src/dslocal.c -o record_write-test && ./record_write-test DIR
+//   cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -I opendirectoryd/src -I opendirectoryd/tests opendirectoryd/tests/record_write-test.c opendirectoryd/src/record_write.c opendirectoryd/src/dslocal.c opendirectoryd/tests/plist_loader.c -o record_write-test && ./record_write-test DIR
 // DIR is an existing empty scratch directory the test writes into and cleans up after itself.
 #define _POSIX_C_SOURCE 200809L
 #include <dirent.h>
@@ -9,6 +9,7 @@
 
 #include "check.h"
 #include "dslocal.h"
+#include "plist_loader.h"
 #include "record_write.h"
 
 #define UUID_A "11111111-1111-1111-1111-111111111111"
@@ -197,6 +198,14 @@ static void files(const char* dir) {
 	struct stat st;
 	CHECK(stat(path, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0644);
 	CHECK(count_entries(dir) == 1); /* the temp file is gone */
+	/* The test reader loads the file from disk, and refuses text that is not in the writer's layout. */
+	ods_user_t loaded;
+	const char* reason = "";
+	CHECK_ERR(ODS_OK, test_plist_load(path, "ann.plist", false, &loaded, NULL, &reason));
+	CHECK(loaded.uid == 501 && !strcmp(loaded.name, "ann"));
+	CHECK_ERR(ODS_E_INVALID_FIELD, test_plist_convert("<key>x</key>", "ann.plist", false, &loaded, NULL, &reason));
+	CHECK_ERR(ODS_E_INVALID_FIELD, test_plist_convert("<key>a</key><array><string>1", "ann.plist", false, &loaded, NULL, &reason));
+	CHECK_ERR(ODS_E_INVALID_FIELD, test_plist_load("/var/nonexistent/x.plist", "x.plist", false, &loaded, NULL, &reason));
 	free(want);
 
 	/* A stale temp file from a crashed write is replaced; a replacing write swaps the contents. */
@@ -283,88 +292,17 @@ static void fsync_failure(const char* dir) {
 	rmdir(sub);
 }
 
-/* The writer's output read back through the loader's converter (dslocal.c). The XML is read by a small reader
- * for exactly this layout, because the real loader needs CoreFoundation; that reader unescapes and builds the
- * key -> strings table the converter takes. */
-typedef struct {
-	size_t n;
-	char* key[16];
-	size_t nv[16];
-	char** val[16];
-} parsed_t;
-
-static char* until(const char** p, const char* end) {
-	const char* e = strstr(*p, end);
-	if (!e) return NULL;
-	char* out = calloc(1, (size_t)(e - *p) + 1);
-	size_t w = 0;
-	for (const char* q = *p; q < e;) {
-		if (!strncmp(q, "&amp;", 5)) { out[w++] = '&'; q += 5; }
-		else if (!strncmp(q, "&lt;", 4)) { out[w++] = '<'; q += 4; }
-		else if (!strncmp(q, "&gt;", 4)) { out[w++] = '>'; q += 4; }
-		else out[w++] = *q++;
-	}
-	*p = e + strlen(end);
-	return out;
-}
-
-static void parse(const char* xml, parsed_t* d) {
-	memset(d, 0, sizeof(*d));
-	const char* p = xml;
-	while ((p = strstr(p, "<key>"))) {
-		p += 5;
-		size_t k = d->n++;
-		d->key[k] = until(&p, "</key>");
-		p = strstr(p, "<array");
-		if (!strncmp(p, "<array/>", 8)) { p += 8; continue; }
-		p += 7;
-		for (;;) {
-			while (*p == '\n' || *p == '\t') ++p;
-			if (!strncmp(p, "</array>", 8)) { p += 8; break; }
-			p += 8; /* <string> */
-			d->val[k] = realloc(d->val[k], (d->nv[k] + 1) * sizeof(char*));
-			d->val[k][d->nv[k]++] = until(&p, "</string>");
-		}
-	}
-}
-
-static void parsed_free(parsed_t* d) {
-	for (size_t k = 0; k < d->n; ++k) {
-		for (size_t i = 0; i < d->nv[k]; ++i) free(d->val[k][i]);
-		free(d->val[k]);
-		free(d->key[k]);
-	}
-}
-
-static size_t rt_nkeys(void* c) { return ((parsed_t*)c)->n; }
-static const char* rt_key(void* c, size_t i) { return ((parsed_t*)c)->key[i]; }
-static int rt_nvalues(void* c, const char* key) {
-	parsed_t* d = c;
-	for (size_t k = 0; k < d->n; ++k)
-		if (!strcmp(d->key[k], key)) return (int)d->nv[k];
-	return -1;
-}
-static const char* rt_value(void* c, const char* key, size_t i) {
-	parsed_t* d = c;
-	for (size_t k = 0; k < d->n; ++k)
-		if (!strcmp(d->key[k], key)) return d->val[k][i];
-	return NULL;
-}
-
+/* The writer's output read back through the loader's converter (dslocal.c) by the test-only reader. */
 static void round_trip(void) {
 	char* xml;
 	size_t len;
-	parsed_t d;
 	const char* reason = "";
 	ods_user_t u = user("ann"), back;
 	strcpy(u.realname, "Ann <A&B> caf\xc3\xa9");
 	CHECK_ERR(ODS_OK, ods_record_render_user(&u, &xml, &len));
-	parse(xml, &d);
-	ods_dsdict_t dict = {&d, rt_nkeys, rt_key, rt_nvalues, rt_value};
-	CHECK_ERR(ODS_OK, ods_dslocal_user(&dict, "ann.plist", &back, &reason));
+	CHECK_ERR(ODS_OK, test_plist_convert(xml, "ann.plist", false, &back, NULL, &reason));
 	CHECK(!strcmp(back.name, u.name) && back.uid == u.uid && back.gid == u.gid && !strcmp(back.realname, u.realname) &&
 	      !strcmp(back.home, u.home) && !strcmp(back.shell, u.shell) && !strcmp(back.uuid, u.uuid));
-	parsed_free(&d);
 	free(xml);
 
 	char m[3][ODS_NAME_SIZE] = {"ann", "b&b", "<c>"};
@@ -376,21 +314,17 @@ static void round_trip(void) {
 	g.members = m;
 	g.nmembers = 3;
 	CHECK_ERR(ODS_OK, ods_record_render_group(&g, &xml, &len));
-	parse(xml, &d);
-	CHECK_ERR(ODS_OK, ods_dslocal_group(&dict, "team.plist", &gb, &reason));
+	CHECK_ERR(ODS_OK, test_plist_convert(xml, "team.plist", true, NULL, &gb, &reason));
 	CHECK(!strcmp(gb.name, "team") && gb.gid == 600 && !strcmp(gb.uuid, UUID_A) && gb.nmembers == 3);
 	for (size_t i = 0; i < 3 && i < gb.nmembers; ++i) CHECK(!strcmp(gb.members[i], m[i]));
 	free(gb.members);
-	parsed_free(&d);
 	free(xml);
 
 	g.members = NULL;
 	g.nmembers = 0;
 	CHECK_ERR(ODS_OK, ods_record_render_group(&g, &xml, &len));
-	parse(xml, &d);
-	CHECK_ERR(ODS_OK, ods_dslocal_group(&dict, "team.plist", &gb, &reason));
+	CHECK_ERR(ODS_OK, test_plist_convert(xml, "team.plist", true, NULL, &gb, &reason));
 	CHECK(gb.nmembers == 0 && gb.members == NULL);
-	parsed_free(&d);
 	free(xml);
 }
 
