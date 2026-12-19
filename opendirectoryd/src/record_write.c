@@ -24,10 +24,14 @@
 
 #include "dslocal.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 
 typedef struct {
@@ -159,4 +163,72 @@ ods_err_t ods_record_render_group(const ods_group_t* g, char** out, size_t* len)
 		puts_(&b, "\t<array/>\n");
 	}
 	return finish_render(&b, out, len);
+}
+
+static bool join(char* out, size_t size, const char* dir, const char* prefix, const char* name, const char* suffix) {
+	int n = snprintf(out, size, "%s/%s%s%s", dir, prefix, name, suffix);
+	return n > 0 && (size_t)n < size;
+}
+
+static void default_log(const char* dir, int err) { fprintf(stderr, "opendirectoryd: cannot fsync %s: %s\n", dir, strerror(err)); }
+static ods_record_log_t log_fn = default_log;
+
+void ods_record_set_log(ods_record_log_t fn) { log_fn = fn ? fn : default_log; }
+
+/* The rename or unlink already happened, so a failed directory fsync does not undo the change: report it to the
+ * log (once per call) and let the caller go on, since failing here would tell it the record is not there. */
+static void sync_dir(const char* dir) {
+	int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0 || fsync(fd) != 0) log_fn(dir, errno);
+	if (fd >= 0) close(fd);
+}
+
+static ods_err_t write_file(const char* dir, const char* name, const char* data, size_t len) {
+	char tmp[PATH_MAX], final[PATH_MAX];
+	if (!join(tmp, sizeof(tmp), dir, ODS_TMP_PREFIX, name, ODS_TMP_SUFFIX) || !join(final, sizeof(final), dir, "", name, ".plist")) return ODS_E_TOO_LONG;
+	unlink(tmp); /* a leftover of a crashed write */
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+	if (fd < 0) return ODS_E_IO;
+	bool ok = true;
+	for (size_t off = 0; ok && off < len;) {
+		ssize_t w = write(fd, data + off, len - off);
+		if (w < 0 && errno == EINTR) continue;
+		if (w <= 0) ok = false; else off += (size_t)w;
+	}
+	ok = ok && fsync(fd) == 0;
+	ok = close(fd) == 0 && ok;
+	if (ok) ok = rename(tmp, final) == 0;
+	if (!ok) { unlink(tmp); return ODS_E_IO; }
+	sync_dir(dir);
+	return ODS_OK;
+}
+
+ods_err_t ods_record_write_user(const char* dir, const ods_user_t* u) {
+	char* data;
+	size_t len;
+	ods_err_t e = ods_record_render_user(u, &data, &len);
+	if (e) return e;
+	e = write_file(dir, u->name, data, len);
+	free(data);
+	return e;
+}
+
+ods_err_t ods_record_write_group(const char* dir, const ods_group_t* g) {
+	char* data;
+	size_t len;
+	ods_err_t e = ods_record_render_group(g, &data, &len);
+	if (e) return e;
+	e = write_file(dir, g->name, data, len);
+	free(data);
+	return e;
+}
+
+ods_err_t ods_record_remove(const char* dir, const char* name) {
+	ods_err_t e = check_file_name(name);
+	if (e) return e;
+	char path[PATH_MAX];
+	if (!join(path, sizeof(path), dir, "", name, ".plist")) return ODS_E_TOO_LONG;
+	if (unlink(path) != 0) return errno == ENOENT ? ODS_E_NOT_FOUND : ODS_E_IO;
+	sync_dir(dir);
+	return ODS_OK;
 }

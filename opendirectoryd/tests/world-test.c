@@ -103,7 +103,7 @@ int main(int argc, char** argv) {
 	rec("u", "alice", "501\n");
 	rec("u", "bad", "-1\n");
 	rec("g", "devs", "600\n");
-	{ char p[700]; snprintf(p, sizeof(p), "%s/.hidden.plist", p_users); put(p, "9\n"); snprintf(p, sizeof(p), "%s/notes.txt", p_users); put(p, "9\n"); }
+	{ char p[700]; snprintf(p, sizeof(p), "%s/.hidden.plist", p_users); put(p, "9\n"); snprintf(p, sizeof(p), "%s/notes.txt", p_users); put(p, "9\n"); snprintf(p, sizeof(p), "%s/.hidden.plist.tmp", p_users); put(p, "9\n"); }
 	CHECK(refresh(&w) && w.rejected == 1 && w.nrejects_kept == 1 && strstr(w.rejects[0].path, "bad.plist") && !strcmp(w.rejects[0].reason, "negative id"));
 	CHECK(ods_store_user_by_name(&w.store, "alice") && ods_store_group_by_name(&w.store, "devs"));
 	CHECK(w.store.nusers == 1);

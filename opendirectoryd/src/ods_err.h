@@ -35,13 +35,14 @@ typedef enum {
 	ODS_E_NOT_FOUND,
 	ODS_E_NOMEM,
 	ODS_E_UNAVAILABLE, /* the flat-file set failed to load; reload it (ods_flat_clear, then parse) */
+	ODS_E_IO, /* a record file could not be written or removed */
 } ods_err_t;
 
 static inline const char* ods_strerror(ods_err_t e) {
 	static const char* const names[] = {
 		"ok", "invalid name", "invalid id", "invalid field", "too long", "too many members",
 		"store full", "duplicate", "collides with flat file", "not found", "out of memory",
-		"flat-file set unavailable",
+		"flat-file set unavailable", "i/o error",
 	};
 	return (size_t)e < sizeof(names) / sizeof(names[0]) ? names[e] : "unknown";
 }

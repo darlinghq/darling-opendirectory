@@ -22,7 +22,7 @@
 
 #include "store.h"
 
-/* Renders one dslocal record (DSLOCAL-FORMAT.md) as an XML property list. The store checks a record
+/* Renders and writes one dslocal record (DSLOCAL-FORMAT.md) as an XML property list. The store checks a record
  * (store.c); the writer refuses only what would corrupt the file or its path: a name that is empty, starts
  * with '.', contains '/' or a control character or is too long for a file name, and any string that is not
  * valid UTF-8 without control characters (ODS_E_INVALID_NAME / ODS_E_INVALID_FIELD). Output over the loader's
@@ -31,5 +31,19 @@
 /* Renders the file contents into a malloc'd, NUL-terminated buffer (*len excludes the NUL); the caller frees. */
 ods_err_t ods_record_render_user(const ods_user_t*, char** out, size_t* len);
 ods_err_t ods_record_render_group(const ods_group_t*, char** out, size_t* len);
+
+/* Writes dir/<name>.plist atomically: the bytes go to the dot file dir/.<name>.plist.tmp (which the loader
+ * ignores), are fsync'd, and are renamed over the target; the directory is then fsync'd. On any failure the
+ * temp file is removed and the old target, if any, is untouched (ODS_E_IO). Replaces an existing record. */
+ods_err_t ods_record_write_user(const char* dir, const ods_user_t*);
+ods_err_t ods_record_write_group(const char* dir, const ods_group_t*);
+
+/* A directory fsync that fails after the rename or unlink does not fail the call (the change is made); it is
+ * reported to this function, once per call. The default writes a line to stderr. NULL restores the default. */
+typedef void (*ods_record_log_t)(const char* dir, int err);
+void ods_record_set_log(ods_record_log_t);
+
+/* Unlinks dir/<name>.plist and fsyncs dir. ODS_E_NOT_FOUND when there is no such file. */
+ods_err_t ods_record_remove(const char* dir, const char* name);
 
 #endif
