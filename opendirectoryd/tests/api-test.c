@@ -440,6 +440,63 @@ static void change_user_text(const char* base) {
 	fx_free(&fx);
 }
 
+static void change_user_ids(const char* base) {
+	fixture_t fx;
+	fx_init(&fx, base, "root:*:0:0:r:/var/root:/bin/sh\nflat:*:700:20:f:/h:/bin/sh\n", "");
+	ods_api_result_t r;
+	CHECK(create(&fx, 0, USER, "ann", &r) == ODS_API_OK && r.user.uid == 501);
+	CHECK(create(&fx, 0, USER, "bob", &r) == ODS_API_OK && r.user.uid == 502);
+	char bob_uuid[ODS_UUID_SIZE];
+	strcpy(bob_uuid, r.user.uuid);
+	fx.env.write_user = counting_user;
+	writes = 0;
+
+	CHECK(change(&fx, 0, USER, "ann", SET, K_UID, "600", NULL, &r) == ODS_API_OK && r.user.uid == 600);
+	CHECK(ods_store_user_by_uid(&fx.world.store, 600) != NULL && ods_store_user_by_uid(&fx.world.store, 501) == NULL && writes == 1);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_UID, "600", NULL, &r) == ODS_API_OK && writes == 1);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_GID, "80", NULL, &r) == ODS_API_OK && r.user.gid == 80 && r.user.uid == 600);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_GID, "99999", NULL, &r) == ODS_API_OK && r.user.gid == 99999); /* the group need not exist */
+	CHECK(writes == 3);
+
+	/* Collisions and bad ids change nothing. */
+	const char* bad[] = {"502" /* bob */, "0" /* flat root */, "700" /* flat */, "abc", "-1", "", "2147483648", "12345678901234567", " 5", "5 "};
+	for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
+		CHECK(change(&fx, 0, USER, "ann", SET, K_UID, bad[i], NULL, &r) == ODS_API_VALUE_SCHEMA && r.info);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_GID, "x", NULL, &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(writes == 3 && ods_store_user_by_name(&fx.world.store, "ann")->uid == 600);
+	/* Single-valued rules apply to ids too. */
+	CHECK(change(&fx, 0, USER, "ann", ADD, K_UID, "1", NULL, &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_UID, NULL, NULL, &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(change(&fx, 0, USER, "ann", REMOVE, K_UID, "600", NULL, &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(change(&fx, 0, USER, "ann", REMOVE, K_UID, "7", NULL, &r) == ODS_API_VALUE_NOT_FOUND);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_UID, "1", "2", &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(writes == 3);
+	/* The freed uid is handed out again. */
+	CHECK(create(&fx, 0, USER, "cy", &r) == ODS_API_OK && r.user.uid == 501);
+
+	/* GeneratedUID: a valid new one is stored, a used or malformed one is refused. */
+	const char* fresh = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+	CHECK(change(&fx, 0, USER, "ann", SET, K_UUID, fresh, NULL, &r) == ODS_API_OK && !strcmp(r.user.uuid, fresh));
+	CHECK(ods_store_user_by_uuid(&fx.world.store, fresh) != NULL);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_UUID, bob_uuid, NULL, &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_UUID, "not-a-uuid", NULL, &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_UUID, NULL, NULL, &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(!strcmp(ods_store_user_by_name(&fx.world.store, "ann")->uuid, fresh));
+
+	/* The id of a record that a flat account shadows is still taken. */
+	CHECK(create(&fx, 0, USER, "late", &r) == ODS_API_OK);
+	int32_t late_uid = r.user.uid;
+	char late_uuid[ODS_UUID_SIZE];
+	strcpy(late_uuid, r.user.uuid);
+	put_file(fx.passwd, "root:*:0:0:r:/var/root:/bin/sh\nflat:*:700:20:f:/h:/bin/sh\nlate:*:900:20:L:/h:/bin/sh\n");
+	char id[16];
+	snprintf(id, sizeof(id), "%d", late_uid);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_UID, id, NULL, &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_UUID, late_uuid, NULL, &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(ods_store_has_user(&fx.world.store, "late") && ods_store_user_by_name(&fx.world.store, "late") == NULL);
+	fx_free(&fx);
+}
+
 /* A flat set that failed to load refuses writes. */
 static void unavailable(const char* base) {
 	fixture_t fx;
@@ -548,6 +605,7 @@ int main(int argc, char** argv) {
 	reload_failure_keeps_file(argv[1]);
 	unavailable(argv[1]);
 	change_user_text(argv[1]);
+	change_user_ids(argv[1]);
 	delete_records(argv[1]);
 	delete_shadowed(argv[1]);
 	return finish("api-test");

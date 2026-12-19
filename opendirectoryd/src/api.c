@@ -197,18 +197,21 @@ void ods_api_delete_record(const ods_api_env_t* env, ods_world_t* w, uid_t euid,
 }
 
 /* The attributes a change may touch. */
-typedef enum { F_TEXT, F_PASSWORD, F_NAME } attr_type_t;
+typedef enum { F_TEXT, F_ID, F_PASSWORD, F_NAME } attr_type_t;
 typedef struct {
 	const char* key;
 	ods_rec_kind_t kind;
 	attr_type_t type;
-	size_t offset, size; /* of the char array in the record (F_TEXT, F_NAME) */
+	size_t offset, size; /* of the field in the record: a char array, or an int32 for F_ID */
 	bool optional; /* may be empty */
 } attr_t;
 
 #define USER_ATTR(key, type, field, optional) {key, ODS_REC_USER, type, offsetof(ods_user_t, field), sizeof(((ods_user_t*)0)->field), optional}
 static const attr_t attrs[] = {
 	USER_ATTR(K_NAME, F_NAME, name, false),
+	USER_ATTR(K_UID, F_ID, uid, false),
+	USER_ATTR(K_GID, F_ID, gid, false),
+	USER_ATTR(K_UUID, F_TEXT, uuid, false), /* the store checks the format */
 	USER_ATTR(K_REALNAME, F_TEXT, realname, true),
 	USER_ATTR(K_HOME, F_TEXT, home, false),
 	USER_ATTR(K_SHELL, F_TEXT, shell, false),
@@ -225,6 +228,19 @@ static const attr_t* find_attr(ods_rec_kind_t kind, const char* key) {
 static ods_api_status_t apply(const attr_t* a, void* rec, ods_attr_op_t op, const char* const* v, size_t n, const char** info) {
 	if (!a) return ODS_API_OK; /* deleting or removing from an attribute that is not there */
 	char* field = (char*)rec + a->offset;
+	if (a->type == F_ID) {
+		/* The same rules on the id's decimal text, converted back afterwards. */
+		attr_t as_text = *a;
+		char text[16];
+		snprintf(text, sizeof(text), "%d", *(int32_t*)field);
+		as_text.type = F_TEXT;
+		as_text.size = sizeof(text);
+		as_text.offset = 0;
+		ods_api_status_t st = apply(&as_text, text, op, v, n, info);
+		if (st != ODS_API_OK) return st;
+		if (!ods_dslocal_parse_id(text, (int32_t*)field)) { *info = "the value is not a decimal id"; return ODS_API_VALUE_SCHEMA; }
+		return ODS_API_OK;
+	}
 	if (a->type == F_PASSWORD) {
 		if (op == ODS_ATTR_REMOVE || (op == ODS_ATTR_SET && n == 0)) return ODS_API_OK;
 		if (n == 1 && strcmp(v[0], "*") == 0) return ODS_API_OK;
@@ -274,6 +290,7 @@ void ods_api_change_attribute(const ods_api_env_t* env, ods_world_t* w, uid_t eu
 	if (st != ODS_API_OK) { fail(r, st, info); return; }
 	if (memcmp(&before, &after, sizeof(before)) != 0) {
 		ods_err_t e = ods_store_replace_user(&w->store, &after);
+		if (e == ODS_E_DUPLICATE || e == ODS_E_COLLISION) { fail(r, ODS_API_VALUE_SCHEMA, "the id or uuid is already used by another record"); return; }
 		if (e) { fail_err(r, e, "the record would be invalid"); return; }
 		if ((e = env->write_user(env->users_dir, &after))) {
 			ods_store_replace_user(&w->store, &before);

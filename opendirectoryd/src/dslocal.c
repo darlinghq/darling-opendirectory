@@ -56,7 +56,7 @@ static ods_err_t check_shape(const ods_dsdict_t* d, const spec_t* spec, size_t n
 	return ODS_OK;
 }
 
-static bool parse_id(const char* s, int32_t* out) {
+bool ods_dslocal_parse_id(const char* s, int32_t* out) {
 	if (!*s) return false;
 	long long v = 0;
 	for (const char* p = s; *p; ++p) {
@@ -87,8 +87,8 @@ ods_err_t ods_dslocal_user(const ods_dsdict_t* d, const char* file_name, ods_use
 	if (e) return e;
 	memset(out, 0, sizeof(*out));
 	if (!name_matches_file(V(K_NAME), file_name)) { *reason = "RecordName does not match the file name"; return ODS_E_INVALID_FIELD; }
-	if (!parse_id(V(K_UID), &out->uid)) { *reason = "UniqueID is not a decimal id"; return ODS_E_INVALID_FIELD; }
-	if (!parse_id(V(K_GID), &out->gid)) { *reason = "PrimaryGroupID is not a decimal id"; return ODS_E_INVALID_FIELD; }
+	if (!ods_dslocal_parse_id(V(K_UID), &out->uid)) { *reason = "UniqueID is not a decimal id"; return ODS_E_INVALID_FIELD; }
+	if (!ods_dslocal_parse_id(V(K_GID), &out->gid)) { *reason = "PrimaryGroupID is not a decimal id"; return ODS_E_INVALID_FIELD; }
 	if (!copy(out->name, sizeof(out->name), V(K_NAME)) || !copy(out->realname, sizeof(out->realname), V(K_REALNAME)) ||
 	    !copy(out->home, sizeof(out->home), V(K_HOME)) || !copy(out->shell, sizeof(out->shell), V(K_SHELL)) ||
 	    !copy(out->uuid, sizeof(out->uuid), V(K_UUID))) {
@@ -103,7 +103,7 @@ ods_err_t ods_dslocal_group(const ods_dsdict_t* d, const char* file_name, ods_gr
 	if (e) return e;
 	memset(out, 0, sizeof(*out));
 	if (!name_matches_file(V(K_NAME), file_name)) { *reason = "RecordName does not match the file name"; return ODS_E_INVALID_FIELD; }
-	if (!parse_id(V(K_GID), &out->gid)) { *reason = "PrimaryGroupID is not a decimal id"; return ODS_E_INVALID_FIELD; }
+	if (!ods_dslocal_parse_id(V(K_GID), &out->gid)) { *reason = "PrimaryGroupID is not a decimal id"; return ODS_E_INVALID_FIELD; }
 	if (!copy(out->name, sizeof(out->name), V(K_NAME)) || !copy(out->uuid, sizeof(out->uuid), V(K_UUID))) {
 		*reason = "a value is too long";
 		return ODS_E_TOO_LONG;

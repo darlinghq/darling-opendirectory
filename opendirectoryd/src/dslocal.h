@@ -60,6 +60,9 @@ typedef struct {
 
 #define ODS_DSLOCAL_FILE_MAX (1u << 20) /* the loader refuses larger record files; the writer never produces them */
 
+/* A plain decimal id, 0 to 2147483647 (no sign, no whitespace, not empty). */
+bool ods_dslocal_parse_id(const char* s, int32_t* out);
+
 #define ODS_DSLOCAL_VERSION_KEY "dsAttrTypeDarling:DSLocalFormatVersion"
 #define ODS_DSLOCAL_VERSION "1"
 
