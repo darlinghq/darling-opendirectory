@@ -15,6 +15,7 @@ add_darling_executable(opendirectoryd
 	src/dslocal_cf.c
 	src/world.c
 	src/record_write.c
+	src/api.c
 )
 
 target_link_libraries(opendirectoryd CoreFoundation)
