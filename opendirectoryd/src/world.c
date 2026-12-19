@@ -158,6 +158,11 @@ static ods_err_t load_dir(ods_world_t* w, const char* dir, bool is_group) {
 		if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) { e = ODS_E_INVALID_FIELD; reason = "not a regular file (symlinks are refused)"; }
 		else if ((e = w->loader(path, names[i], is_group, &u, &g, &reason)) == ODS_OK)
 			e = is_group ? ods_store_add_group(&w->store, &g) : ods_store_add_user(&w->store, &u);
+		/* Still counted as refused, but kept hidden: its id stays taken, and it returns when the flat entry goes. */
+		if (e == ODS_E_COLLISION) {
+			ods_err_t shadow = is_group ? ods_store_add_shadowed_group(&w->store, &g) : ods_store_add_shadowed_user(&w->store, &u);
+			if (shadow == ODS_E_NOMEM) e = shadow; /* any other refusal keeps the collision as the reason */
+		}
 		if (is_group) free(g.members);
 		if (e == ODS_E_NOMEM) { result = e; break; }
 		if (e) {

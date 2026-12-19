@@ -67,6 +67,15 @@ ods_err_t ods_store_add_group(ods_store_t*, const ods_group_t*);
 ods_err_t ods_store_replace_group(ods_store_t*, const ods_group_t*);
 ods_err_t ods_store_remove_group(ods_store_t*, const char* name);
 
+/* Adds a record whose name or id a flat-file account already holds, as a hidden record: it is never returned,
+ * but its id and uuid stay taken (ods_store_next_free_id) and it is visible again if the flat entry goes away.
+ * Every other check of add applies. The world loads such files this way so they are not forgotten. */
+ods_err_t ods_store_add_shadowed_user(ods_store_t*, const ods_user_t*);
+ods_err_t ods_store_add_shadowed_group(ods_store_t*, const ods_group_t*);
+/* Whether a record of this name is held, hidden or not. */
+bool ods_store_has_user(const ods_store_t*, const char* name);
+bool ods_store_has_group(const ods_store_t*, const char* name);
+
 const ods_user_t* ods_store_user_by_name(const ods_store_t*, const char*);
 const ods_user_t* ods_store_user_by_uid(const ods_store_t*, int32_t);
 const ods_user_t* ods_store_user_by_uuid(const ods_store_t*, const char*);

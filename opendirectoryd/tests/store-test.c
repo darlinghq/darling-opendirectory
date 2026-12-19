@@ -596,6 +596,54 @@ static void flat_dot_name_lookups(void) {
 	ods_flat_free(&f);
 }
 
+/* A record shadowed by a flat-file account is held hidden: never returned, its id and uuid stay taken, and it is
+ * visible again when the flat entry goes away. */
+static void shadowed_records(void) {
+	ods_store_t s;
+	ods_flat_t f;
+	ods_store_init(&s);
+	ods_flat_init(&f);
+	ods_store_set_flat(&s, &f);
+	const char pw[] = "late:*:900:20:L:/h:/bin/sh\nother:*:777:20:O:/h:/bin/sh\n";
+	const char gr[] = "late:*:910:\n";
+	CHECK_ERR(ODS_OK, ods_flat_parse_passwd(&f, pw, sizeof(pw) - 1));
+	CHECK_ERR(ODS_OK, ods_flat_parse_group(&f, gr, sizeof(gr) - 1));
+	ods_user_t u = user("late", 501, UUID_A);
+	CHECK_ERR(ODS_E_COLLISION, ods_store_add_user(&s, &u));
+	CHECK_ERR(ODS_OK, ods_store_add_shadowed_user(&s, &u));
+	CHECK(ods_store_has_user(&s, "late") && ods_store_user_by_name(&s, "late") == NULL && ods_store_user_by_uid(&s, 501) == NULL);
+	size_t cur = 0;
+	CHECK(ods_store_next_user(&s, &cur) == NULL);
+	int32_t id = 0;
+	CHECK_ERR(ODS_OK, ods_store_next_free_id(&s, ODS_ID_UID, 501, &id));
+	CHECK(id == 502); /* the hidden record's uid is taken */
+	CHECK_ERR(ODS_E_DUPLICATE, ods_store_add_shadowed_user(&s, &u)); /* the other checks still apply */
+	u = user("late2", 501, UUID_B);
+	CHECK_ERR(ODS_E_DUPLICATE, ods_store_add_user(&s, &u));
+	u = user("fine", 501, UUID_B);
+	CHECK_ERR(ODS_E_DUPLICATE, ods_store_add_shadowed_user(&s, &u));
+	u = user("fine", 502, UUID_A);
+	CHECK_ERR(ODS_E_DUPLICATE, ods_store_add_shadowed_user(&s, &u)); /* uuid of the hidden record */
+	u = user("-bad", 502, UUID_B);
+	CHECK_ERR(ODS_E_INVALID_NAME, ods_store_add_shadowed_user(&s, &u));
+	/* A record that collides with nothing is added as usual. */
+	u = user("plain", 503, UUID_C);
+	CHECK_ERR(ODS_OK, ods_store_add_shadowed_user(&s, &u));
+	CHECK(ods_store_user_by_name(&s, "plain") != NULL);
+
+	ods_group_t g = group("late", 600, UUID_D, NULL, 0);
+	CHECK_ERR(ODS_OK, ods_store_add_shadowed_group(&s, &g));
+	CHECK(ods_store_has_group(&s, "late") && ods_store_group_by_name(&s, "late") == NULL);
+	CHECK_ERR(ODS_OK, ods_store_next_free_id(&s, ODS_ID_GID, 600, &id));
+	CHECK(id == 601);
+
+	/* The flat entry goes away: the hidden records are visible again. */
+	ods_flat_clear(&f);
+	CHECK(ods_store_user_by_name(&s, "late") != NULL && ods_store_group_by_name(&s, "late") != NULL);
+	ods_store_free(&s);
+	ods_flat_free(&f);
+}
+
 int main(void) {
 	validation_users();
 	validation_groups();
@@ -611,5 +659,6 @@ int main(void) {
 	grouplist_failed();
 	next_free_id();
 	flat_dot_name_lookups();
+	shadowed_records();
 	return finish("store-test");
 }

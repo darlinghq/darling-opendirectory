@@ -127,13 +127,13 @@ static ods_group_t* find_group(const ods_store_t* s, const char* name) {
 
 static ods_err_t flat_ready(const ods_store_t* s) { return s->flat && s->flat->failed ? ODS_E_UNAVAILABLE : ODS_OK; }
 
-static ods_err_t put_user(ods_store_t* s, const ods_user_t* u, bool replace) {
+static ods_err_t put_user(ods_store_t* s, const ods_user_t* u, bool replace, bool shadowed) {
 	ods_err_t e = flat_ready(s);
 	if (e) return e;
 	if ((e = check_user(u))) return e;
 	ods_user_t* old = find_user(s, u->name);
 	if (replace ? old == NULL : old != NULL) return replace ? ODS_E_NOT_FOUND : ODS_E_DUPLICATE;
-	if (user_hidden(s, u)) return ODS_E_COLLISION;
+	if (!shadowed && user_hidden(s, u)) return ODS_E_COLLISION;
 	for (size_t i = 0; i < s->nusers; ++i)
 		if (&s->users[i] != old && s->users[i].uid == u->uid) return ODS_E_DUPLICATE;
 	if (uuid_used(s, u->uuid, old, NULL)) return ODS_E_DUPLICATE;
@@ -146,13 +146,13 @@ static ods_err_t put_user(ods_store_t* s, const ods_user_t* u, bool replace) {
 	return ODS_OK;
 }
 
-static ods_err_t put_group(ods_store_t* s, const ods_group_t* g, bool replace) {
+static ods_err_t put_group(ods_store_t* s, const ods_group_t* g, bool replace, bool shadowed) {
 	ods_err_t e = flat_ready(s);
 	if (e) return e;
 	if ((e = check_group(g))) return e;
 	ods_group_t* old = find_group(s, g->name);
 	if (replace ? old == NULL : old != NULL) return replace ? ODS_E_NOT_FOUND : ODS_E_DUPLICATE;
-	if (group_hidden(s, g)) return ODS_E_COLLISION;
+	if (!shadowed && group_hidden(s, g)) return ODS_E_COLLISION;
 	for (size_t i = 0; i < s->ngroups; ++i)
 		if (&s->groups[i] != old && s->groups[i].gid == g->gid) return ODS_E_DUPLICATE;
 	if (uuid_used(s, g->uuid, NULL, old)) return ODS_E_DUPLICATE;
@@ -174,10 +174,15 @@ static ods_err_t put_group(ods_store_t* s, const ods_group_t* g, bool replace) {
 	return ODS_OK;
 }
 
-ods_err_t ods_store_add_user(ods_store_t* s, const ods_user_t* u) { return put_user(s, u, false); }
-ods_err_t ods_store_replace_user(ods_store_t* s, const ods_user_t* u) { return put_user(s, u, true); }
-ods_err_t ods_store_add_group(ods_store_t* s, const ods_group_t* g) { return put_group(s, g, false); }
-ods_err_t ods_store_replace_group(ods_store_t* s, const ods_group_t* g) { return put_group(s, g, true); }
+ods_err_t ods_store_add_user(ods_store_t* s, const ods_user_t* u) { return put_user(s, u, false, false); }
+ods_err_t ods_store_replace_user(ods_store_t* s, const ods_user_t* u) { return put_user(s, u, true, false); }
+ods_err_t ods_store_add_group(ods_store_t* s, const ods_group_t* g) { return put_group(s, g, false, false); }
+ods_err_t ods_store_replace_group(ods_store_t* s, const ods_group_t* g) { return put_group(s, g, true, false); }
+ods_err_t ods_store_add_shadowed_user(ods_store_t* s, const ods_user_t* u) { return put_user(s, u, false, true); }
+ods_err_t ods_store_add_shadowed_group(ods_store_t* s, const ods_group_t* g) { return put_group(s, g, false, true); }
+
+bool ods_store_has_user(const ods_store_t* s, const char* name) { return find_user(s, name) != NULL; }
+bool ods_store_has_group(const ods_store_t* s, const char* name) { return find_group(s, name) != NULL; }
 
 ods_err_t ods_store_remove_user(ods_store_t* s, const char* name) {
 	ods_err_t e = flat_ready(s);

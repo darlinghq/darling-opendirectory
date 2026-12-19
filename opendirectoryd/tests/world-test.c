@@ -155,6 +155,8 @@ int main(int argc, char** argv) {
 	put(p_passwd, "root:*:0:0:System:/var/root:/bin/sh\nalice:*:700:20:Flat:/h/alice:/bin/sh\n");
 	CHECK(refresh(&w));
 	CHECK(ods_store_user_by_name(&w.store, "alice") == NULL && w.rejected == 2);
+	CHECK(ods_store_has_user(&w.store, "alice")); /* held hidden: its id stays taken */
+	{ int32_t id = 0; CHECK(ods_store_next_free_id(&w.store, ODS_ID_UID, 777, &id) == ODS_OK && id == 778); }
 
 	/* In-place edit that removes it, same inode: the record comes back. */
 	put_inplace(p_passwd, "root:*:0:0:System:/var/root:/bin/sh\n#lice:*:700:20:Flat:/h/alice:/bin/sh\n", 1000);
