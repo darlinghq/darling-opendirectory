@@ -1,9 +1,15 @@
 // Host test for src/api.c. Run from the repository root:
-//   cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -I opendirectoryd/src opendirectoryd/tests/api-test.c opendirectoryd/src/api.c opendirectoryd/src/store.c opendirectoryd/src/flat.c opendirectoryd/src/fsi_tokenize.c -o api-test && ./api-test
+//   cc -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -fsanitize=address,undefined -I opendirectoryd/src -I opendirectoryd/tests opendirectoryd/tests/api-test.c opendirectoryd/tests/plist_loader.c opendirectoryd/src/api.c opendirectoryd/src/record_write.c opendirectoryd/src/dslocal.c opendirectoryd/src/world.c opendirectoryd/src/store.c opendirectoryd/src/flat.c opendirectoryd/src/fsi_tokenize.c -o api-test && ./api-test DIR
+// DIR is an existing empty scratch directory; the test makes and removes its own subdirectory in it.
+#include <dirent.h>
 #include <errno.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "api.h"
 #include "check.h"
+#include "plist_loader.h"
+#include "record_write.h"
 
 static void authorization(void) {
 	CHECK(ods_api_authorized(0));
@@ -89,10 +95,252 @@ static void uuid(void) {
 	ods_store_free(&s);
 }
 
-int main(void) {
+/* A world over files in dir/w: passwd, master.passwd, group and the two record directories. */
+typedef struct {
+	char dir[512], passwd[600], master[600], group[600], users[600], groups[600];
+	ods_world_t world;
+	ods_api_env_t env;
+} fixture_t;
+
+static void put_file(const char* path, const char* text) {
+	FILE* f = fopen(path, "w");
+	fputs(text, f);
+	fclose(f);
+}
+
+static void fx_init(fixture_t* fx, const char* base, const char* passwd, const char* group) {
+	snprintf(fx->dir, sizeof(fx->dir), "%s/w", base);
+	snprintf(fx->passwd, sizeof(fx->passwd), "%s/passwd", fx->dir);
+	snprintf(fx->master, sizeof(fx->master), "%s/master.passwd", fx->dir);
+	snprintf(fx->group, sizeof(fx->group), "%s/group", fx->dir);
+	snprintf(fx->users, sizeof(fx->users), "%s/users", fx->dir);
+	snprintf(fx->groups, sizeof(fx->groups), "%s/groups", fx->dir);
+	CHECK(mkdir(fx->dir, 0755) == 0 && mkdir(fx->users, 0755) == 0 && mkdir(fx->groups, 0755) == 0);
+	put_file(fx->passwd, passwd);
+	put_file(fx->group, group);
+	ods_world_init(&fx->world, fx->passwd, fx->master, fx->group, fx->users, fx->groups, test_plist_load);
+	ods_api_env_init(&fx->env, fx->users, fx->groups);
+}
+
+static void unlink_all(const char* dir) {
+	DIR* d = opendir(dir);
+	for (struct dirent* e; d && (e = readdir(d));) {
+		char p[1200];
+		snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
+		unlink(p);
+	}
+	if (d) closedir(d);
+}
+
+static void fx_free(fixture_t* fx) {
+	ods_world_free(&fx->world);
+	unlink_all(fx->users);
+	unlink_all(fx->groups);
+	unlink(fx->passwd);
+	unlink(fx->master);
+	unlink(fx->group);
+	rmdir(fx->users);
+	rmdir(fx->groups);
+	rmdir(fx->dir);
+}
+
+static size_t nfiles(const char* dir) {
+	size_t n = 0;
+	DIR* d = opendir(dir);
+	for (struct dirent* e; d && (e = readdir(d));)
+		if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) ++n;
+	if (d) closedir(d);
+	return n;
+}
+
+static ods_api_status_t create(fixture_t* fx, uid_t euid, ods_rec_kind_t kind, const char* name, ods_api_result_t* r) {
+	ods_api_create_record(&fx->env, &fx->world, euid, kind, name, r);
+	return r->status;
+}
+
+static void create_user(const char* base) {
+	fixture_t fx;
+	fx_init(&fx, base, "root:*:0:0:r:/var/root:/bin/sh\nflat:*:501:20:f:/h:/bin/sh\nflat2:*:502:20:f:/h:/bin/sh\n", "staff:*:20:\n");
+	ods_api_result_t r;
+	CHECK(create(&fx, 0, ODS_REC_USER, "ann", &r) == ODS_API_OK && r.info == NULL && r.changed);
+	/* 501 and 502 belong to flat-file users */
+	CHECK(r.user.uid == 503 && r.user.gid == 20 && !strcmp(r.user.name, "ann") && !strcmp(r.user.home, "/var/empty") &&
+	      !strcmp(r.user.shell, "/usr/bin/false") && r.user.realname[0] == '\0' && strlen(r.user.uuid) == 36);
+	const ods_user_t* u = ods_store_user_by_name(&fx.world.store, "ann");
+	CHECK(u && u->uid == 503 && !strcmp(u->uuid, r.user.uuid)); /* the world was reloaded from the file */
+	CHECK(nfiles(fx.users) == 1 && nfiles(fx.groups) == 0);
+	char uuid1[ODS_UUID_SIZE];
+	strcpy(uuid1, r.user.uuid);
+
+	CHECK(create(&fx, 0, ODS_REC_USER, "bob", &r) == ODS_API_OK && r.user.uid == 504 && strcmp(r.user.uuid, uuid1) != 0);
+	CHECK(nfiles(fx.users) == 2);
+
+	/* Refused: the name of a directory record, of a flat-file account, an invalid name; nothing is written. */
+	CHECK(create(&fx, 0, ODS_REC_USER, "ann", &r) == ODS_API_ALREADY_EXISTS && r.info && !r.changed);
+	CHECK(create(&fx, 0, ODS_REC_USER, "flat", &r) == ODS_API_ALREADY_EXISTS);
+	CHECK(create(&fx, 0, ODS_REC_USER, "root", &r) == ODS_API_ALREADY_EXISTS);
+	const char* bad[] = {"", ".x", "a/b", "a b", "-x"};
+	for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) CHECK(create(&fx, 0, ODS_REC_USER, bad[i], &r) == ODS_API_VALUE_SCHEMA);
+	char longname[300];
+	memset(longname, 'n', sizeof(longname) - 1);
+	longname[sizeof(longname) - 1] = '\0';
+	CHECK(create(&fx, 0, ODS_REC_USER, longname, &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(nfiles(fx.users) == 2);
+	/* A user and a group may share a name. */
+	CHECK(create(&fx, 0, ODS_REC_GROUP, "ann", &r) == ODS_API_OK);
+	ods_api_result_free(&r);
+	fx_free(&fx);
+}
+
+static void create_group(const char* base) {
+	fixture_t fx;
+	fx_init(&fx, base, "flat:*:501:20:f:/h:/bin/sh\n", "staff:*:20:\nflatg:*:501:\n");
+	ods_api_result_t r;
+	CHECK(create(&fx, 0, ODS_REC_GROUP, "team", &r) == ODS_API_OK && r.info == NULL && r.changed);
+	CHECK(r.group.gid == 502 && !strcmp(r.group.name, "team") && r.group.nmembers == 0 && r.group.members == NULL && strlen(r.group.uuid) == 36);
+	ods_api_result_free(&r);
+	CHECK(nfiles(fx.groups) == 1 && nfiles(fx.users) == 0);
+	CHECK(ods_store_group_by_gid(&fx.world.store, 502) != NULL);
+	CHECK(create(&fx, 0, ODS_REC_GROUP, "team2", &r) == ODS_API_OK && r.group.gid == 503);
+	ods_api_result_free(&r);
+	CHECK(create(&fx, 0, ODS_REC_GROUP, "team", &r) == ODS_API_ALREADY_EXISTS);
+	CHECK(create(&fx, 0, ODS_REC_GROUP, "staff", &r) == ODS_API_ALREADY_EXISTS);
+	/* gids and uids are separate: the first user still gets 502 (501 is a flat uid). */
+	CHECK(create(&fx, 0, ODS_REC_USER, "ann", &r) == ODS_API_OK && r.user.uid == 502);
+	fx_free(&fx);
+}
+
+/* A record file shadowed by a flat-file account keeps its id: a new record never gets it, so the shadowed one can
+ * return when the flat entry goes away without a clash. */
+static void create_skips_shadowed_ids(const char* base) {
+	fixture_t fx;
+	fx_init(&fx, base, "", "");
+	ods_api_result_t r;
+	CHECK(create(&fx, 0, ODS_REC_USER, "late", &r) == ODS_API_OK && r.user.uid == 501);
+	CHECK(create(&fx, 0, ODS_REC_GROUP, "latg", &r) == ODS_API_OK && r.group.gid == 501);
+	put_file(fx.passwd, "late:*:900:20:L:/h:/bin/sh\n");
+	put_file(fx.group, "latg:*:901:\n");
+	CHECK(create(&fx, 0, ODS_REC_USER, "new", &r) == ODS_API_OK && r.user.uid == 502);
+	CHECK(create(&fx, 0, ODS_REC_GROUP, "newg", &r) == ODS_API_OK && r.group.gid == 502);
+	ods_api_result_free(&r);
+	put_file(fx.passwd, "");
+	put_file(fx.group, "");
+	CHECK(create(&fx, 0, ODS_REC_USER, "next", &r) == ODS_API_OK && r.user.uid == 503);
+	const ods_user_t* late = ods_store_user_by_name(&fx.world.store, "late");
+	CHECK(late && late->uid == 501 && ods_store_user_by_uid(&fx.world.store, 502) != NULL);
+	CHECK(ods_store_group_by_name(&fx.world.store, "latg") != NULL);
+	fx_free(&fx);
+}
+
+static void refusals_before_work(const char* base) {
+	fixture_t fx;
+	fx_init(&fx, base, "", "");
+	ods_api_result_t r;
+	CHECK(create(&fx, 501, ODS_REC_USER, "ann", &r) == ODS_API_PERMISSION && !r.changed);
+	CHECK(create(&fx, (uid_t)-1, ODS_REC_USER, "ann", &r) == ODS_API_PERMISSION);
+	CHECK(create(&fx, 0, (ods_rec_kind_t)7, "ann", &r) == ODS_API_INVALID_TYPE);
+	CHECK(nfiles(fx.users) == 0 && nfiles(fx.groups) == 0);
+	fx_free(&fx);
+}
+
+static ods_err_t failing_user(const char* dir, const ods_user_t* u) { (void)dir; (void)u; return ODS_E_IO; }
+static ods_err_t failing_group(const char* dir, const ods_group_t* g) { (void)dir; (void)g; return ODS_E_IO; }
+static ods_err_t junk_user(const char* dir, const ods_user_t* u) {
+	char p[700];
+	snprintf(p, sizeof(p), "%s/%s.plist", dir, u->name);
+	put_file(p, "not a property list");
+	return ODS_OK;
+}
+
+static const char* flat_path;
+static ods_err_t shadowing_user(const char* dir, const ods_user_t* u) {
+	ods_err_t e = ods_record_write_user(dir, u);
+	char line[300];
+	snprintf(line, sizeof(line), "%s:*:900:20:F:/h:/bin/sh\n", u->name);
+	put_file(flat_path, line);
+	return e;
+}
+static ods_err_t failing_remove(const char* dir, const char* name) { (void)dir; (void)name; return ODS_E_IO; }
+
+static ods_err_t junk_group(const char* dir, const ods_group_t* g) {
+	char p[700];
+	snprintf(p, sizeof(p), "%s/%s.plist", dir, g->name);
+	put_file(p, "not a property list");
+	return ODS_OK;
+}
+
+/* A failed write leaves the store and the files as before, and does not leak the id. */
+static void write_failure_rolls_back(const char* base) {
+	fixture_t fx;
+	fx_init(&fx, base, "", "");
+	fx.env.write_user = failing_user;
+	fx.env.write_group = failing_group;
+	ods_api_result_t r;
+	CHECK(create(&fx, 0, ODS_REC_USER, "ann", &r) == ODS_API_PLUGIN && r.info);
+	CHECK(ods_store_user_by_name(&fx.world.store, "ann") == NULL && fx.world.store.nusers == 0 && nfiles(fx.users) == 0);
+	CHECK(create(&fx, 0, ODS_REC_GROUP, "team", &r) == ODS_API_PLUGIN);
+	CHECK(fx.world.store.ngroups == 0 && nfiles(fx.groups) == 0);
+	ods_api_env_init(&fx.env, fx.users, fx.groups);
+	CHECK(create(&fx, 0, ODS_REC_USER, "ann", &r) == ODS_API_OK && r.user.uid == ODS_API_FIRST_ID);
+	/* A file the loader refuses after a "successful" write is reported and taken out again. */
+	fx.env.write_user = junk_user;
+	CHECK(create(&fx, 0, ODS_REC_USER, "bob", &r) == ODS_API_PLUGIN && r.changed && r.info && strstr(r.info, "file was removed"));
+	CHECK(ods_store_user_by_name(&fx.world.store, "bob") == NULL && nfiles(fx.users) == 1);
+	fx.env.write_group = junk_group;
+	CHECK(create(&fx, 0, ODS_REC_GROUP, "team", &r) == ODS_API_PLUGIN && r.info && strstr(r.info, "file was removed"));
+	CHECK(nfiles(fx.groups) == 0 && !ods_store_has_group(&fx.world.store, "team"));
+	/* A flat account takes the name before the reload: the same rollback. */
+	flat_path = fx.passwd;
+	fx.env.write_user = shadowing_user;
+	CHECK(create(&fx, 0, ODS_REC_USER, "cy", &r) == ODS_API_PLUGIN && r.info && strstr(r.info, "file was removed"));
+	CHECK(nfiles(fx.users) == 1 && !ods_store_has_user(&fx.world.store, "cy"));
+	fx.env.write_user = junk_user;
+	fx.env.remove_record = failing_remove;
+	CHECK(create(&fx, 0, ODS_REC_USER, "dee", &r) == ODS_API_PLUGIN && r.info && strstr(r.info, "could not be removed"));
+	CHECK(nfiles(fx.users) == 2);
+	fx_free(&fx);
+}
+
+static ods_err_t no_uuid(char out[ODS_UUID_SIZE]) { (void)out; return ODS_E_IO; }
+
+static void uuid_failure(const char* base) {
+	fixture_t fx;
+	fx_init(&fx, base, "", "");
+	fx.env.new_uuid = no_uuid;
+	ods_api_result_t r;
+	CHECK(create(&fx, 0, ODS_REC_USER, "ann", &r) == ODS_API_PLUGIN && r.info && strstr(r.info, "random"));
+	CHECK(create(&fx, 0, ODS_REC_GROUP, "team", &r) == ODS_API_PLUGIN);
+	CHECK(nfiles(fx.users) == 0 && nfiles(fx.groups) == 0 && fx.world.store.nusers == 0);
+	fx_free(&fx);
+}
+
+/* A flat set that failed to load refuses writes. */
+static void unavailable(const char* base) {
+	fixture_t fx;
+	fx_init(&fx, base, "", "");
+	unlink(fx.passwd);
+	CHECK(mkdir(fx.passwd, 0755) == 0); /* exists but cannot be read as a file */
+	ods_api_result_t r;
+	CHECK(create(&fx, 0, ODS_REC_USER, "ann", &r) == ODS_API_DAEMON);
+	CHECK(nfiles(fx.users) == 0);
+	rmdir(fx.passwd);
+	put_file(fx.passwd, "");
+	CHECK(create(&fx, 0, ODS_REC_USER, "ann", &r) == ODS_API_OK); /* recovers once the file reads again */
+	fx_free(&fx);
+}
+
+int main(int argc, char** argv) {
+	if (argc != 2) { fprintf(stderr, "usage: api-test DIR\n"); return 2; }
 	authorization();
 	status_mapping();
 	uuid();
 	uuid_short_reads();
+	create_user(argv[1]);
+	create_group(argv[1]);
+	create_skips_shadowed_ids(argv[1]);
+	refusals_before_work(argv[1]);
+	write_failure_rolls_back(argv[1]);
+	uuid_failure(argv[1]);
+	unavailable(argv[1]);
 	return finish("api-test");
 }

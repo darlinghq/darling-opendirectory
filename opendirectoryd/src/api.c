@@ -25,7 +25,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
+
+#include "record_write.h"
 
 bool ods_api_authorized(uid_t euid) { return euid == 0; }
 
@@ -69,3 +73,106 @@ ods_err_t ods_api_uuid_v4_from(char out[ODS_UUID_SIZE], ssize_t (*rd)(int, void*
 }
 
 ods_err_t ods_api_uuid_v4(char out[ODS_UUID_SIZE]) { return ods_api_uuid_v4_from(out, read); }
+
+void ods_api_env_init(ods_api_env_t* env, const char* users_dir, const char* groups_dir) {
+	env->users_dir = users_dir;
+	env->groups_dir = groups_dir;
+	env->write_user = ods_record_write_user;
+	env->write_group = ods_record_write_group;
+	env->remove_record = ods_record_remove;
+	env->new_uuid = ods_api_uuid_v4;
+}
+
+void ods_api_result_free(ods_api_result_t* r) {
+	free(r->group.members);
+	r->group.members = NULL;
+}
+
+static void fail(ods_api_result_t* r, ods_api_status_t status, const char* info) {
+	r->status = status;
+	r->info = info;
+}
+
+static void fail_err(ods_api_result_t* r, ods_err_t e, const char* info) { fail(r, ods_api_status_of(e), info); }
+
+/* Reloads the world; a failure leaves it failed closed (world.h), reported as a plugin error. */
+static bool refresh(ods_world_t* w, ods_api_result_t* r) {
+	bool changed = false;
+	ods_err_t e = ods_world_refresh(w, &changed);
+	if (changed) r->changed = true;
+	if (e) fail_err(r, e, "reloading the directory failed");
+	return e == ODS_OK;
+}
+
+/* Copies the stored record of this name into the result; false when there is none (the file was not loaded back). */
+static bool fetch(ods_world_t* w, ods_rec_kind_t kind, const char* name, ods_api_result_t* r) {
+	if (kind == ODS_REC_USER) {
+		const ods_user_t* u = ods_store_user_by_name(&w->store, name);
+		if (u) r->user = *u;
+		return u != NULL;
+	}
+	const ods_group_t* g = ods_store_group_by_name(&w->store, name);
+	if (!g) return false;
+	r->group = *g;
+	r->group.members = NULL;
+	if (g->nmembers) {
+		r->group.members = malloc(g->nmembers * sizeof(*g->members));
+		if (!r->group.members) { r->group.nmembers = 0; fail(r, ODS_API_PLUGIN, "out of memory copying the record; the record file was written, read it back before retrying"); return true; }
+		memcpy(r->group.members, g->members, g->nmembers * sizeof(*g->members));
+	}
+	return true;
+}
+
+void ods_api_create_record(const ods_api_env_t* env, ods_world_t* w, uid_t euid, ods_rec_kind_t kind, const char* name, ods_api_result_t* r) {
+	memset(r, 0, sizeof(*r));
+	if (!ods_api_authorized(euid)) { fail(r, ODS_API_PERMISSION, "only root may change records"); return; }
+	if (kind != ODS_REC_USER && kind != ODS_REC_GROUP) { fail(r, ODS_API_INVALID_TYPE, "only users and groups can be created"); return; }
+	if (!refresh(w, r)) return;
+
+	ods_err_t e;
+	char uuid[ODS_UUID_SIZE];
+	if ((e = env->new_uuid(uuid))) { fail_err(r, e, "no random source for GeneratedUID"); return; }
+	int32_t id;
+	if ((e = ods_store_next_free_id(&w->store, kind == ODS_REC_USER ? ODS_ID_UID : ODS_ID_GID, ODS_API_FIRST_ID, &id))) { fail_err(r, e, "no free id"); return; }
+	if (kind == ODS_REC_USER) {
+		ods_user_t u;
+		memset(&u, 0, sizeof(u));
+		snprintf(u.name, sizeof(u.name), "%s", name);
+		u.uid = id;
+		u.gid = ODS_API_DEFAULT_GID;
+		snprintf(u.home, sizeof(u.home), "%s", ODS_API_DEFAULT_HOME);
+		snprintf(u.shell, sizeof(u.shell), "%s", ODS_API_DEFAULT_SHELL);
+		snprintf(u.uuid, sizeof(u.uuid), "%s", uuid);
+		if ((e = ods_store_add_user(&w->store, &u))) { fail_err(r, e, "the record was refused"); return; }
+		if ((e = env->write_user(env->users_dir, &u))) {
+			ods_store_remove_user(&w->store, name);
+			fail_err(r, e, "the record file could not be written");
+			return;
+		}
+	} else {
+		ods_group_t g;
+		memset(&g, 0, sizeof(g));
+		snprintf(g.name, sizeof(g.name), "%s", name);
+		g.gid = id;
+		snprintf(g.uuid, sizeof(g.uuid), "%s", uuid);
+		if ((e = ods_store_add_group(&w->store, &g))) { fail_err(r, e, "the record was refused"); return; }
+		if ((e = env->write_group(env->groups_dir, &g))) {
+			ods_store_remove_group(&w->store, name);
+			fail_err(r, e, "the record file could not be written");
+			return;
+		}
+	}
+	/* The reload makes the in-memory state the on-disk state. If it fails the file stays (the outcome is unknown). */
+	if (!refresh(w, r)) {
+		r->info = "reloading the directory failed; the record file was written, read it back before retrying";
+		return;
+	}
+	if (fetch(w, kind, name, r)) return;
+	/* Not visible after the reload (refused by the loader, or a flat account took the name): take the file back out. */
+	ods_err_t e2 = env->remove_record(kind == ODS_REC_USER ? env->users_dir : env->groups_dir, name);
+	bool changed = false;
+	ods_world_refresh(w, &changed);
+	if (changed) r->changed = true;
+	fail(r, ODS_API_PLUGIN, e2 == ODS_OK ? "the written record was not loaded back; its file was removed"
+	                                     : "the written record was not loaded back and its file could not be removed");
+}

@@ -25,6 +25,7 @@
 
 #include "ods_err.h"
 #include "store.h"
+#include "world.h"
 
 /* The record-changing operations behind the api service (create and delete here; attribute changes later).
  * Everything is a plain function over ods_world_t, so host tests drive it without XPC or CoreFoundation;
@@ -56,5 +57,44 @@ ods_api_status_t ods_api_status_of(ods_err_t);
 ods_err_t ods_api_uuid_v4(char out[ODS_UUID_SIZE]);
 /* The same with the read function of the random source given (tests make it return short or interrupted reads). */
 ods_err_t ods_api_uuid_v4_from(char out[ODS_UUID_SIZE], ssize_t (*rd)(int fd, void* buf, size_t n));
+
+/* The collaborators of a call; a test replaces the writer (to force a write failure) or the uuid source. */
+typedef struct {
+	const char* users_dir;
+	const char* groups_dir;
+	ods_err_t (*write_user)(const char* dir, const ods_user_t*);
+	ods_err_t (*write_group)(const char* dir, const ods_group_t*);
+	ods_err_t (*remove_record)(const char* dir, const char* name);
+	ods_err_t (*new_uuid)(char out[ODS_UUID_SIZE]);
+} ods_api_env_t;
+
+/* The real writer (record_write.c) and ods_api_uuid_v4. */
+void ods_api_env_init(ods_api_env_t*, const char* users_dir, const char* groups_dir);
+
+typedef struct {
+	ods_api_status_t status;
+	const char* info; /* a literal saying what went wrong; NULL on success */
+	bool changed; /* the world changed during the call: the caller posts the cache invalidations after unlocking */
+	ods_user_t user; /* the stored record (kind ODS_REC_USER) */
+	ods_group_t group; /* (kind ODS_REC_GROUP); members is malloc'd, ods_api_result_free releases it */
+} ods_api_result_t;
+
+void ods_api_result_free(ods_api_result_t*);
+
+/* New records are complete at once, so Libinfo sees them immediately: a user gets the lowest free UniqueID from
+ * 501, PrimaryGroupID 20 (staff), no real name, home /var/empty and shell /usr/bin/false; a group gets the lowest
+ * free gid from 501 and no members; both get a random GeneratedUID. Later calls change what a client wants. */
+#define ODS_API_FIRST_ID 501
+#define ODS_API_DEFAULT_GID 20
+#define ODS_API_DEFAULT_HOME "/var/empty"
+#define ODS_API_DEFAULT_SHELL "/usr/bin/false"
+
+/* ODNodeCreateRecord for /Local/Default. Refuses a name that is a flat-file account or an existing record
+ * (ODS_API_ALREADY_EXISTS), validates the name through the store, writes the file, reloads the world and
+ * returns the record as it was read back. A failed write is rolled back: the store and the files are as before.
+ * If the record is not visible after the reload (the loader refused the file, or a flat account took the name
+ * meanwhile) its file is removed again and the call fails. If the reload itself fails, or copying the result runs
+ * out of memory, the file stays and the info text says so: the outcome is unknown, read it back before retrying. */
+void ods_api_create_record(const ods_api_env_t*, ods_world_t*, uid_t euid, ods_rec_kind_t, const char* name, ods_api_result_t* out);
 
 #endif
