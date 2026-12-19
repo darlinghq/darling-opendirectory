@@ -24,11 +24,13 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+#include "dslocal.h"
 #include "record_write.h"
 
 bool ods_api_authorized(uid_t euid) { return euid == 0; }
@@ -192,4 +194,93 @@ void ods_api_delete_record(const ods_api_env_t* env, ods_world_t* w, uid_t euid,
 	if (e != ODS_OK && e != ODS_E_NOT_FOUND) { fail_err(r, e, "the record file could not be removed"); return; }
 	if (!refresh(w, r)) return;
 	if (user ? ods_store_has_user(&w->store, name) : ods_store_has_group(&w->store, name)) fail(r, ODS_API_PLUGIN, "the record is still present after its file was removed");
+}
+
+/* The attributes a change may touch. */
+typedef enum { F_TEXT, F_PASSWORD, F_NAME } attr_type_t;
+typedef struct {
+	const char* key;
+	ods_rec_kind_t kind;
+	attr_type_t type;
+	size_t offset, size; /* of the char array in the record (F_TEXT, F_NAME) */
+	bool optional; /* may be empty */
+} attr_t;
+
+#define USER_ATTR(key, type, field, optional) {key, ODS_REC_USER, type, offsetof(ods_user_t, field), sizeof(((ods_user_t*)0)->field), optional}
+static const attr_t attrs[] = {
+	USER_ATTR(K_NAME, F_NAME, name, false),
+	USER_ATTR(K_REALNAME, F_TEXT, realname, true),
+	USER_ATTR(K_HOME, F_TEXT, home, false),
+	USER_ATTR(K_SHELL, F_TEXT, shell, false),
+	{K_PASSWORD, ODS_REC_USER, F_PASSWORD, 0, 0, true},
+};
+
+static const attr_t* find_attr(ods_rec_kind_t kind, const char* key) {
+	for (size_t i = 0; i < sizeof(attrs) / sizeof(*attrs); ++i)
+		if (attrs[i].kind == kind && strcmp(attrs[i].key, key) == 0) return &attrs[i];
+	return NULL;
+}
+
+/* Applies one operation to a copy of the record; *info explains a refusal. */
+static ods_api_status_t apply(const attr_t* a, void* rec, ods_attr_op_t op, const char* const* v, size_t n, const char** info) {
+	if (!a) return ODS_API_OK; /* deleting or removing from an attribute that is not there */
+	char* field = (char*)rec + a->offset;
+	if (a->type == F_PASSWORD) {
+		if (op == ODS_ATTR_REMOVE || (op == ODS_ATTR_SET && n == 0)) return ODS_API_OK;
+		if (n == 1 && strcmp(v[0], "*") == 0) return ODS_API_OK;
+		*info = "only \"*\" is accepted as a password";
+		return ODS_API_VALUE_SCHEMA;
+	}
+	if (op == ODS_ATTR_SET && n == 0) {
+		if (!a->optional) { *info = "a required attribute cannot be empty"; return ODS_API_VALUE_SCHEMA; }
+		field[0] = '\0';
+		return ODS_API_OK;
+	}
+	if (n != 1) { *info = "the attribute takes exactly one value"; return ODS_API_VALUE_SCHEMA; }
+	if (op == ODS_ATTR_REMOVE) {
+		if (a->optional && !field[0]) return ODS_API_OK; /* nothing set, nothing to remove */
+		if (strcmp(field, v[0]) != 0) { *info = "the record does not have that value"; return ODS_API_VALUE_NOT_FOUND; }
+		if (!a->optional) { *info = "a required attribute cannot be emptied"; return ODS_API_VALUE_SCHEMA; }
+		field[0] = '\0';
+		return ODS_API_OK;
+	}
+	if (!a->optional && !v[0][0]) { *info = "a required attribute cannot be empty"; return ODS_API_VALUE_SCHEMA; }
+	if (a->type == F_NAME) {
+		if (strcmp(field, v[0]) == 0) return ODS_API_OK;
+		*info = "a record cannot be renamed";
+		return ODS_API_PERMISSION;
+	}
+	if (op == ODS_ATTR_ADD && field[0]) { *info = "the attribute already has a value"; return ODS_API_VALUE_SCHEMA; }
+	if (strnlen(v[0], a->size) == a->size) { *info = "the value is too long"; return ODS_API_VALUE_SCHEMA; }
+	memcpy(field, v[0], strlen(v[0]) + 1);
+	return ODS_API_OK;
+}
+
+void ods_api_change_attribute(const ods_api_env_t* env, ods_world_t* w, uid_t euid, ods_rec_kind_t kind, const char* name, ods_attr_op_t op,
+                              const char* attr, const char* const* values, size_t nvalues, ods_api_result_t* r) {
+	memset(r, 0, sizeof(*r));
+	if (!ods_api_authorized(euid)) { fail(r, ODS_API_PERMISSION, "only root may change records"); return; }
+	if (kind != ODS_REC_USER) { fail(r, ODS_API_INVALID_TYPE, "only user attributes can be changed"); return; }
+	if (!refresh(w, r)) return;
+	const ods_user_t* stored = ods_store_user_by_name(&w->store, name);
+	if (!stored) { fail(r, ODS_API_NO_LONGER_EXISTS, "not a directory record"); return; }
+	const attr_t* a = find_attr(kind, attr);
+	if (!a && op != ODS_ATTR_REMOVE && !(op == ODS_ATTR_SET && nvalues == 0)) { fail(r, ODS_API_UNKNOWN_ATTRIBUTE, "the attribute is not supported"); return; }
+
+	ods_user_t before = *stored, after;
+	memcpy(&after, &before, sizeof(after));
+	const char* info = NULL;
+	ods_api_status_t st = apply(a, &after, op, values, nvalues, &info);
+	if (st != ODS_API_OK) { fail(r, st, info); return; }
+	if (memcmp(&before, &after, sizeof(before)) != 0) {
+		ods_err_t e = ods_store_replace_user(&w->store, &after);
+		if (e) { fail_err(r, e, "the record would be invalid"); return; }
+		if ((e = env->write_user(env->users_dir, &after))) {
+			ods_store_replace_user(&w->store, &before);
+			fail_err(r, e, "the record file could not be written");
+			return;
+		}
+		if (!refresh(w, r)) { r->info = "reloading the directory failed; the record file was written, read it back before retrying"; return; }
+	}
+	if (!fetch(w, kind, name, r)) fail(r, ODS_API_PLUGIN, "the changed record was not loaded back");
 }

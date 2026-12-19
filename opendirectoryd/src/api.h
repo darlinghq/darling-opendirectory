@@ -43,6 +43,8 @@ typedef enum {
 	ODS_API_VALUE_SCHEMA, /* kODErrorRecordAttributeValueSchemaError */
 	ODS_API_PLUGIN, /* kODErrorPluginError */
 	ODS_API_DAEMON, /* kODErrorDaemonError */
+	ODS_API_UNKNOWN_ATTRIBUTE, /* kODErrorRecordAttributeUnknownType */
+	ODS_API_VALUE_NOT_FOUND, /* kODErrorRecordAttributeValueNotFound */
 } ods_api_status_t;
 
 /* Only euid 0 may change records. This is macOS-parity policy, NOT a security boundary in Darling: any process
@@ -102,5 +104,27 @@ void ods_api_create_record(const ods_api_env_t*, ods_world_t*, uid_t euid, ods_r
  * A name that is a flat-file account or unknown is ODS_API_NO_LONGER_EXISTS, which tells the client to try the flat files. If the file cannot be removed the call
  * fails and the record stays. Only status, info and changed of the result are set. */
 void ods_api_delete_record(const ods_api_env_t*, ods_world_t*, uid_t euid, ods_rec_kind_t, const char* name, ods_api_result_t* out);
+
+typedef enum {
+	ODS_ATTR_SET, /* ODRecordSetValue: replace all values; no values deletes the attribute */
+	ODS_ATTR_ADD, /* ODRecordAddValue: one value */
+	ODS_ATTR_REMOVE, /* ODRecordRemoveValue: one value */
+} ods_attr_op_t;
+
+/* ODRecordSetValue/AddValue/RemoveValue for a record of /Local/Default; attr is the attribute's string constant
+ * ("dsAttrTypeStandard:RealName"). Takes effect at once (the file is written and the world reloaded), so a client
+ * has nothing to synchronize. Only attributes of the daemon's table are accepted:
+ *  - a name outside the table: Set/Add give ODS_API_UNKNOWN_ATTRIBUTE; deleting it (Set with no values) or
+ *    removing a value is a no-op success, as removing an attribute that is not there is for Open Directory;
+ *  - single-valued attributes: Set takes one value (none deletes an optional one, a required one is a schema error),
+ *    Add refuses when a value exists, Remove needs the current value (else ODS_API_VALUE_NOT_FOUND; an optional
+ *    attribute that is not set is a no-op success) and refuses to empty a required attribute; a required attribute
+ *    is never set to an empty value;
+ *  - Password accepts only "*" and stores nothing (real passwords are later work); RecordName accepts only its
+ *    current value, a rename is ODS_API_PERMISSION.
+ * A record that is not a directory record is ODS_API_NO_LONGER_EXISTS. A change that alters nothing writes nothing.
+ * The result carries the stored record. */
+void ods_api_change_attribute(const ods_api_env_t*, ods_world_t*, uid_t euid, ods_rec_kind_t, const char* name, ods_attr_op_t,
+                              const char* attr, const char* const* values, size_t nvalues, ods_api_result_t* out);
 
 #endif

@@ -55,6 +55,9 @@ typedef struct {
 #define K_UUID "dsAttrTypeStandard:GeneratedUID"
 #define K_MEMBERS "dsAttrTypeStandard:GroupMembership"
 
+/* kODAttributeTypePassword (CFOpenDirectory/Core/constants.c): accepted by the api, never stored in a record. */
+#define K_PASSWORD "dsAttrTypeStandard:Password"
+
 #define ODS_DSLOCAL_FILE_MAX (1u << 20) /* the loader refuses larger record files; the writer never produces them */
 
 #define ODS_DSLOCAL_VERSION_KEY "dsAttrTypeDarling:DSLocalFormatVersion"

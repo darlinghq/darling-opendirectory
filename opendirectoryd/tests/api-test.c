@@ -338,6 +338,108 @@ static void reload_failure_keeps_file(const char* base) {
 	fx_free(&fx);
 }
 
+static int writes;
+static ods_err_t counting_user(const char* dir, const ods_user_t* u) { ++writes; return ods_record_write_user(dir, u); }
+
+static ods_api_status_t change(fixture_t* fx, uid_t euid, ods_rec_kind_t kind, const char* name, ods_attr_op_t op, const char* attr,
+                               const char* v1, const char* v2, ods_api_result_t* r) {
+	const char* vals[2] = {v1, v2};
+	ods_api_change_attribute(&fx->env, &fx->world, euid, kind, name, op, attr, vals, v1 ? (v2 ? 2 : 1) : 0, r);
+	return r->status;
+}
+
+#define SET ODS_ATTR_SET
+#define ADD ODS_ATTR_ADD
+#define REMOVE ODS_ATTR_REMOVE
+#define USER ODS_REC_USER
+
+static void change_user_text(const char* base) {
+	fixture_t fx;
+	fx_init(&fx, base, "root:*:0:0:r:/var/root:/bin/sh\n", "");
+	ods_api_result_t r;
+	CHECK(create(&fx, 0, USER, "ann", &r) == ODS_API_OK);
+	fx.env.write_user = counting_user;
+	writes = 0;
+	const ods_user_t* u;
+
+	CHECK(change(&fx, 0, USER, "ann", SET, K_REALNAME, "Ann X", NULL, &r) == ODS_API_OK && r.changed && !strcmp(r.user.realname, "Ann X"));
+	u = ods_store_user_by_name(&fx.world.store, "ann");
+	CHECK(u && !strcmp(u->realname, "Ann X") && writes == 1);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_HOME, "/h/ann", NULL, &r) == ODS_API_OK && !strcmp(r.user.home, "/h/ann"));
+	CHECK(change(&fx, 0, USER, "ann", SET, K_SHELL, "/bin/zsh", NULL, &r) == ODS_API_OK && !strcmp(r.user.shell, "/bin/zsh"));
+	CHECK(writes == 3);
+	/* Nothing changes: nothing is written. */
+	CHECK(change(&fx, 0, USER, "ann", SET, K_SHELL, "/bin/zsh", NULL, &r) == ODS_API_OK && !r.changed && writes == 3);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_REALNAME, "Ann X", NULL, &r) == ODS_API_OK && writes == 3);
+
+	/* Single-valued rules. */
+	CHECK(change(&fx, 0, USER, "ann", SET, K_REALNAME, "a", "b", &r) == ODS_API_VALUE_SCHEMA && r.info);
+	CHECK(change(&fx, 0, USER, "ann", ADD, K_REALNAME, "Other", NULL, &r) == ODS_API_VALUE_SCHEMA); /* has a value */
+	CHECK(change(&fx, 0, USER, "ann", ADD, K_REALNAME, NULL, NULL, &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(change(&fx, 0, USER, "ann", REMOVE, K_REALNAME, "Wrong", NULL, &r) == ODS_API_VALUE_NOT_FOUND);
+	CHECK(change(&fx, 0, USER, "ann", REMOVE, K_REALNAME, "Ann X", NULL, &r) == ODS_API_OK && r.user.realname[0] == '\0');
+	int w0 = writes;
+	CHECK(change(&fx, 0, USER, "ann", REMOVE, K_REALNAME, "x", NULL, &r) == ODS_API_OK && writes == w0); /* not set: nothing to do */
+	CHECK(change(&fx, 0, USER, "ann", ADD, K_REALNAME, "Back", NULL, &r) == ODS_API_OK && !strcmp(r.user.realname, "Back"));
+	CHECK(change(&fx, 0, USER, "ann", SET, K_REALNAME, NULL, NULL, &r) == ODS_API_OK && r.user.realname[0] == '\0'); /* optional: deleted */
+	CHECK(change(&fx, 0, USER, "ann", SET, K_HOME, NULL, NULL, &r) == ODS_API_VALUE_SCHEMA); /* required */
+	CHECK(change(&fx, 0, USER, "ann", SET, K_HOME, "", NULL, &r) == ODS_API_VALUE_SCHEMA); /* also with an empty value */
+	CHECK(change(&fx, 0, USER, "ann", SET, K_SHELL, "", NULL, &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_NAME, "", NULL, &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(change(&fx, 0, USER, "ann", REMOVE, K_HOME, "/h/ann", NULL, &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(change(&fx, 0, USER, "ann", REMOVE, K_HOME, "/elsewhere", NULL, &r) == ODS_API_VALUE_NOT_FOUND);
+	CHECK(change(&fx, 0, USER, "ann", ADD, K_HOME, "/x", NULL, &r) == ODS_API_VALUE_SCHEMA);
+	u = ods_store_user_by_name(&fx.world.store, "ann");
+	CHECK(u && !strcmp(u->home, "/h/ann") && u->realname[0] == '\0');
+
+	/* Values the store would refuse leave everything as it was. */
+	int before = writes;
+	char longv[ODS_STR_SIZE + 1];
+	memset(longv, 'x', ODS_STR_SIZE);
+	longv[ODS_STR_SIZE] = '\0';
+	CHECK(change(&fx, 0, USER, "ann", SET, K_REALNAME, longv, NULL, &r) == ODS_API_VALUE_SCHEMA && strstr(r.info, "too long"));
+	CHECK(change(&fx, 0, USER, "ann", SET, K_REALNAME, "a\nb", NULL, &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(writes == before && ods_store_user_by_name(&fx.world.store, "ann")->realname[0] == '\0');
+
+	/* Password: only "*", stored nowhere. RecordName: only itself. */
+	before = writes;
+	CHECK(change(&fx, 0, USER, "ann", SET, K_PASSWORD, "*", NULL, &r) == ODS_API_OK);
+	CHECK(change(&fx, 0, USER, "ann", ADD, K_PASSWORD, "*", NULL, &r) == ODS_API_OK);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_PASSWORD, "secret", NULL, &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_PASSWORD, "*", "*", &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(change(&fx, 0, USER, "ann", REMOVE, K_PASSWORD, "x", NULL, &r) == ODS_API_OK);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_PASSWORD, NULL, NULL, &r) == ODS_API_OK);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_NAME, "ann", NULL, &r) == ODS_API_OK);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_NAME, "bob", NULL, &r) == ODS_API_PERMISSION && r.info);
+	CHECK(change(&fx, 0, USER, "ann", ADD, K_NAME, "bob", NULL, &r) == ODS_API_PERMISSION);
+	CHECK(change(&fx, 0, USER, "ann", SET, K_NAME, NULL, NULL, &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(change(&fx, 0, USER, "ann", REMOVE, K_NAME, "ann", NULL, &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(change(&fx, 0, USER, "ann", REMOVE, K_NAME, "bob", NULL, &r) == ODS_API_VALUE_NOT_FOUND);
+	CHECK(writes == before && nfiles(fx.users) == 1);
+
+	/* Names outside the table. */
+	CHECK(change(&fx, 0, USER, "ann", SET, "dsAttrTypeStandard:Foo", "x", NULL, &r) == ODS_API_UNKNOWN_ATTRIBUTE && r.info);
+	CHECK(change(&fx, 0, USER, "ann", ADD, "dsAttrTypeStandard:Foo", "x", NULL, &r) == ODS_API_UNKNOWN_ATTRIBUTE);
+	CHECK(change(&fx, 0, USER, "ann", SET, "dsAttrTypeStandard:Foo", NULL, NULL, &r) == ODS_API_OK); /* delete: nothing to do */
+	CHECK(change(&fx, 0, USER, "ann", REMOVE, "dsAttrTypeStandard:Foo", "x", NULL, &r) == ODS_API_OK);
+	CHECK(writes == before);
+
+	/* Who and what. */
+	CHECK(change(&fx, 501, USER, "ann", SET, K_REALNAME, "x", NULL, &r) == ODS_API_PERMISSION);
+	CHECK(change(&fx, 0, USER, "root", SET, K_REALNAME, "x", NULL, &r) == ODS_API_NO_LONGER_EXISTS); /* a flat account */
+	CHECK(change(&fx, 0, USER, "nobody", SET, K_REALNAME, "x", NULL, &r) == ODS_API_NO_LONGER_EXISTS);
+	CHECK(change(&fx, 0, (ods_rec_kind_t)5, "ann", SET, K_REALNAME, "x", NULL, &r) == ODS_API_INVALID_TYPE);
+	CHECK(writes == before);
+
+	/* A failed write leaves the old record in the store and in the file. */
+	fx.env.write_user = failing_user;
+	CHECK(change(&fx, 0, USER, "ann", SET, K_REALNAME, "lost", NULL, &r) == ODS_API_PLUGIN && r.info);
+	CHECK(ods_store_user_by_name(&fx.world.store, "ann")->realname[0] == '\0');
+	bool changed;
+	CHECK(ods_world_refresh(&fx.world, &changed) == ODS_OK && ods_store_user_by_name(&fx.world.store, "ann")->realname[0] == '\0');
+	fx_free(&fx);
+}
+
 /* A flat set that failed to load refuses writes. */
 static void unavailable(const char* base) {
 	fixture_t fx;
@@ -445,6 +547,7 @@ int main(int argc, char** argv) {
 	uuid_failure(argv[1]);
 	reload_failure_keeps_file(argv[1]);
 	unavailable(argv[1]);
+	change_user_text(argv[1]);
 	delete_records(argv[1]);
 	delete_shadowed(argv[1]);
 	return finish("api-test");
