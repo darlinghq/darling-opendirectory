@@ -1,7 +1,15 @@
 // Host test for src/flat.c. Run from the repository root:
-//   cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -I opendirectoryd/src opendirectoryd/tests/flat-test.c opendirectoryd/src/flat.c opendirectoryd/src/fsi_tokenize.c -o flat-test && ./flat-test
+//   cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Wl,--wrap=realloc -I opendirectoryd/src opendirectoryd/tests/flat-test.c opendirectoryd/src/flat.c opendirectoryd/src/fsi_tokenize.c -o flat-test && ./flat-test
 #include "check.h"
 #include "flat.h"
+
+/* --wrap=realloc routes the tokenizer's allocations (it calls realloc directly) through this counter. */
+void* __real_realloc(void*, size_t);
+static int tok_fail_at, tok_calls;
+void* __wrap_realloc(void* p, size_t n) {
+	if (tok_fail_at && ++tok_calls == tok_fail_at) return NULL;
+	return __real_realloc(p, n);
+}
 
 static int flat_user(const ods_flat_t* f, const char* name, uint32_t uid) {
 	for (size_t i = 0; i < f->nusers; ++i)
@@ -163,7 +171,31 @@ static void flat_alloc_failure(void) {
 	free(t);
 }
 
+/* A tokenizer allocation failure on any line is ODS_E_NOMEM and a failed set, never a skipped (malformed) account:
+ * a skipped flat account would let a directory record with its name show. */
+static void flat_tokenizer_failure(void) {
+	const char* pw = "a:*:1:1::0:0:A:/:/bin/sh\nb:*:2:2:B:/:/bin/sh\n";
+	const char* gr = "g:*:7:a,b,c\nh:*:8:b\n";
+	for (int kind = 0; kind < 2; ++kind) {
+		for (tok_fail_at = 1; tok_fail_at <= 40; ++tok_fail_at) {
+			ods_flat_t f;
+			ods_flat_init(&f);
+			tok_calls = 0;
+			ods_err_t e = kind ? ods_flat_parse_group(&f, gr, strlen(gr)) : ods_flat_parse_passwd(&f, pw, strlen(pw));
+			if (e == ODS_OK) {
+				CHECK(!f.failed && f.malformed == 0);
+				CHECK(kind ? ods_flat_has_group(&f, "g", -1) && ods_flat_has_group(&f, "h", -1) : ods_flat_has_user(&f, "a", -1) && ods_flat_has_user(&f, "b", -1));
+			} else {
+				CHECK(e == ODS_E_NOMEM && f.failed);
+			}
+			ods_flat_free(&f);
+		}
+	}
+	tok_fail_at = 0;
+}
+
 int main(void) {
+	flat_tokenizer_failure();
 	flat_parsing();
 	flat_caps();
 	flat_lookups();

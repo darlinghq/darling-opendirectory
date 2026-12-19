@@ -125,7 +125,11 @@ static int passwd_line(ods_flat_t* f, char* l) {
 	int nt = 0;
 	char** t = _fsi_tokenize(l, ":", 1, &nt);
 	int r = LINE_BAD;
-	if (t && (nt == 7 || nt == 10) && fsi_tokens_count(t) == (size_t)nt) {
+	/* _fsi_tokenize counts every token it meets but stores only those it could allocate for: a stored count
+	 * below the counted one (or NULL with tokens counted) is an allocation failure, never a malformed line. */
+	if (fsi_tokens_count(t) != (size_t)nt) {
+		r = LINE_NOMEM;
+	} else if (t && (nt == 7 || nt == 10)) {
 		if (!ods_grow(f->realloc_fn, (void**)&f->users, &f->cap_users, f->nusers, sizeof(f->users[0]), ODS_FLAT_MAX)) {
 			r = f->nusers >= ODS_FLAT_MAX ? LINE_BAD : LINE_NOMEM;
 		} else {
@@ -143,7 +147,8 @@ static int group_line(ods_flat_t* f, char* l) {
 	char** t = _fsi_tokenize(l, ":", 1, &nt);
 	char** m = NULL;
 	int r = LINE_BAD;
-	if (!t || nt != 4 || fsi_tokens_count(t) != 4) goto out;
+	if (fsi_tokens_count(t) != (size_t)nt) { r = LINE_NOMEM; goto out; }
+	if (!t || nt != 4) goto out;
 	m = _fsi_tokenize(t[3], ",", 1, &nm);
 	if (nm && (!m || fsi_tokens_count(m) != (size_t)nm)) { r = LINE_NOMEM; goto out; }
 	if (!ods_grow(f->realloc_fn, (void**)&f->groups, &f->cap_groups, f->ngroups, sizeof(f->groups[0]), ODS_FLAT_MAX)) {
