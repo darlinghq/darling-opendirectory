@@ -32,9 +32,13 @@
 #include <notify_keys.h>
 #include <pthread.h>
 
+#include <opendirectory/odconstants.h>
+
+#include "api_cf.h"
 #include "dslocal_cf.h"
 #include "libinfo.h"
 #include "log.h"
+#include "record_write.h"
 #include "rpc.h"
 #include "world.h"
 
@@ -395,6 +399,90 @@ static void handle_new_libinfo_connection(xpc_connection_t connection) {
 	xpc_connection_resume(connection);
 }
 
+// ---- api service (WIRE.md) ----
+
+static dispatch_queue_t api_service_queue = NULL;
+static xpc_connection_t api_service_listener = NULL;
+static ods_api_env_t api_env;
+
+static void record_write_log(const char* dir, int err) {
+	general_log_error("cannot fsync %s: %s", dir, strerror(err));
+}
+
+static void handle_api_request(xpc_object_t request) {
+	size_t length = 0;
+	const void* bytes = xpc_dictionary_get_data(request, kODXPCMessageRequest, &length);
+	// No copy: the codec refuses oversize data before it looks at the bytes.
+	CFDataRef data = bytes ? CFDataCreateWithBytesNoCopy(NULL, bytes, length, kCFAllocatorNull) : NULL;
+	CFDataRef reply_data = NULL;
+	bool changed = false;
+	uint64_t code;
+
+	// (uid_t)-1 when the peer's euid is unknown: refused by ods_api_authorized.
+	uid_t euid = xpc_connection_get_euid(xpc_dictionary_get_remote_connection(request));
+
+	pthread_mutex_lock(&world_lock);
+	bool reloaded = refresh_world_locked();
+	code = odd_api_handle(&api_env, &world, euid, data, &reply_data, &changed);
+	pthread_mutex_unlock(&world_lock);
+	if (data) {
+		CFRelease(data);
+	}
+
+	// Before the reply, so the client that just changed a record finds the caches already invalidated.
+	if (reloaded || changed) {
+		post_cache_invalidations();
+	}
+
+	xpc_object_t reply = xpc_dictionary_create_reply(request);
+	if (reply_data) {
+		xpc_dictionary_set_data(reply, kODXPCReplyData, CFDataGetBytePtr(reply_data), CFDataGetLength(reply_data));
+		CFRelease(reply_data);
+	}
+	xpc_dictionary_set_uint64(reply, kODXPCReplyError, code);
+	xpc_connection_send_message(xpc_dictionary_get_remote_connection(request), reply);
+	xpc_release(reply);
+}
+
+static void handle_new_api_connection(xpc_connection_t connection) {
+	xpc_connection_set_event_handler(connection, ^(xpc_object_t object) {
+		xpc_type_t type = xpc_get_type(object);
+
+		if (type == XPC_TYPE_DICTIONARY) {
+			handle_api_request(object);
+		} else if (type == XPC_TYPE_ERROR && object != XPC_ERROR_CONNECTION_INVALID) {
+			general_log_error("api connection received XPC error: %@", object);
+		}
+	});
+	xpc_connection_resume(connection);
+}
+
+static void start_api_service(void) {
+	ods_record_set_log(record_write_log);
+	ods_api_env_init(&api_env, ODD_DSLOCAL_USERS_DIR, ODD_DSLOCAL_GROUPS_DIR);
+
+	api_service_queue = dispatch_queue_create(ODD_API_SERVICE_NAME, DISPATCH_QUEUE_CONCURRENT);
+	if (!api_service_queue) {
+		abort();
+	}
+
+	api_service_listener = xpc_connection_create_mach_service(ODD_API_SERVICE_NAME, api_service_queue, XPC_CONNECTION_MACH_SERVICE_LISTENER);
+	if (!api_service_listener) {
+		abort();
+	}
+
+	xpc_connection_set_event_handler(api_service_listener, ^(xpc_object_t object) {
+		xpc_type_t type = xpc_get_type(object);
+
+		if (type == XPC_TYPE_CONNECTION) {
+			handle_new_api_connection(object);
+		} else if (type == XPC_TYPE_ERROR) {
+			general_log_error("api service listener received XPC error: %@", object);
+		}
+	});
+	xpc_connection_resume(api_service_listener);
+}
+
 static void start_libinfo_service(void) {
 	// Libinfo's ds module would send this daemon's own getpw*/getgr* calls (the membership service makes
 	// them) back to this daemon. Flat files only, from the first call on.
@@ -442,6 +530,7 @@ static void start_libinfo_service(void) {
 
 int main(int argc, char** argv) {
 	start_libinfo_service();
+	start_api_service();
 
 	membership_service_queue = dispatch_queue_create(ODD_MEMBERSHIP_SERVICE_NAME, DISPATCH_QUEUE_CONCURRENT);
 	if (!membership_service_queue) {
