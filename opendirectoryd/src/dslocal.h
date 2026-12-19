@@ -43,6 +43,20 @@ typedef struct {
 	const char* (*value)(void* ctx, const char* key, size_t i);
 } ods_dsdict_t;
 
+/* Attribute names are the string values of the public CFOpenDirectory constants
+ * (CFOpenDirectory/src/constants.c: kODAttributeType RecordName :243, UniqueID :175, PrimaryGroupID :141,
+ * FullName :105, NFSHomeDirectory :127, UserShell :178, GUID :111, GroupMembership :210). */
+#define K_NAME "dsAttrTypeStandard:RecordName"
+#define K_UID "dsAttrTypeStandard:UniqueID"
+#define K_GID "dsAttrTypeStandard:PrimaryGroupID"
+#define K_REALNAME "dsAttrTypeStandard:RealName"
+#define K_HOME "dsAttrTypeStandard:NFSHomeDirectory"
+#define K_SHELL "dsAttrTypeStandard:UserShell"
+#define K_UUID "dsAttrTypeStandard:GeneratedUID"
+#define K_MEMBERS "dsAttrTypeStandard:GroupMembership"
+
+#define ODS_DSLOCAL_FILE_MAX (1u << 20) /* the loader refuses larger record files; the writer never produces them */
+
 #define ODS_DSLOCAL_VERSION_KEY "dsAttrTypeDarling:DSLocalFormatVersion"
 #define ODS_DSLOCAL_VERSION "1"
 

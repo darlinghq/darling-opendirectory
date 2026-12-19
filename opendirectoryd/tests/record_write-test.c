@@ -1,0 +1,164 @@
+// Host test for src/record_write.c. Run from the repository root:
+//   cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -I opendirectoryd/src opendirectoryd/tests/record_write-test.c opendirectoryd/src/record_write.c -o record_write-test && ./record_write-test
+#include "check.h"
+#include "dslocal.h"
+#include "record_write.h"
+
+#define UUID_A "11111111-1111-1111-1111-111111111111"
+
+static const char HEAD[] =
+	"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+	"<plist version=\"1.0\">\n<dict>\n"
+	"\t<key>dsAttrTypeDarling:DSLocalFormatVersion</key>\n\t<array>\n\t\t<string>1</string>\n\t</array>\n";
+
+static ods_user_t user(const char* name) {
+	ods_user_t u;
+	memset(&u, 0, sizeof(u));
+	snprintf(u.name, sizeof(u.name), "%s", name);
+	u.uid = 501;
+	u.gid = 20;
+	snprintf(u.realname, sizeof(u.realname), "Ann <A&B>");
+	snprintf(u.home, sizeof(u.home), "/h/%s", name);
+	snprintf(u.shell, sizeof(u.shell), "/bin/sh");
+	snprintf(u.uuid, sizeof(u.uuid), "%s", UUID_A);
+	return u;
+}
+
+static void render_user(void) {
+	ods_user_t u = user("ann");
+	char* out = NULL;
+	size_t len = 0;
+	CHECK_ERR(ODS_OK, ods_record_render_user(&u, &out, &len));
+	char want[2048];
+	snprintf(want, sizeof(want), "%s%s", HEAD,
+		"\t<key>dsAttrTypeStandard:RecordName</key>\n\t<array>\n\t\t<string>ann</string>\n\t</array>\n"
+		"\t<key>dsAttrTypeStandard:UniqueID</key>\n\t<array>\n\t\t<string>501</string>\n\t</array>\n"
+		"\t<key>dsAttrTypeStandard:PrimaryGroupID</key>\n\t<array>\n\t\t<string>20</string>\n\t</array>\n"
+		"\t<key>dsAttrTypeStandard:RealName</key>\n\t<array>\n\t\t<string>Ann &lt;A&amp;B&gt;</string>\n\t</array>\n"
+		"\t<key>dsAttrTypeStandard:NFSHomeDirectory</key>\n\t<array>\n\t\t<string>/h/ann</string>\n\t</array>\n"
+		"\t<key>dsAttrTypeStandard:UserShell</key>\n\t<array>\n\t\t<string>/bin/sh</string>\n\t</array>\n"
+		"\t<key>dsAttrTypeStandard:GeneratedUID</key>\n\t<array>\n\t\t<string>" UUID_A "</string>\n\t</array>\n"
+		"</dict>\n</plist>\n");
+	CHECK(out && len == strlen(want) && strcmp(out, want) == 0);
+	free(out);
+
+	/* Valid UTF-8 passes through; an empty real name is an empty string element. */
+	strcpy(u.realname, "caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80");
+	CHECK_ERR(ODS_OK, ods_record_render_user(&u, &out, &len));
+	CHECK(strstr(out, "<string>caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80</string>"));
+	free(out);
+	u.realname[0] = '\0';
+	CHECK_ERR(ODS_OK, ods_record_render_user(&u, &out, &len));
+	CHECK(strstr(out, "<key>dsAttrTypeStandard:RealName</key>\n\t<array>\n\t\t<string></string>"));
+	free(out);
+}
+
+static void render_group(void) {
+	char m[2][ODS_NAME_SIZE] = {"ann", "b&b"};
+	ods_group_t g;
+	memset(&g, 0, sizeof(g));
+	strcpy(g.name, "team");
+	g.gid = 600;
+	strcpy(g.uuid, UUID_A);
+	g.members = m;
+	g.nmembers = 2;
+	char* out = NULL;
+	size_t len = 0;
+	CHECK_ERR(ODS_OK, ods_record_render_group(&g, &out, &len));
+	char want[2048];
+	snprintf(want, sizeof(want), "%s%s", HEAD,
+		"\t<key>dsAttrTypeStandard:RecordName</key>\n\t<array>\n\t\t<string>team</string>\n\t</array>\n"
+		"\t<key>dsAttrTypeStandard:PrimaryGroupID</key>\n\t<array>\n\t\t<string>600</string>\n\t</array>\n"
+		"\t<key>dsAttrTypeStandard:GeneratedUID</key>\n\t<array>\n\t\t<string>" UUID_A "</string>\n\t</array>\n"
+		"\t<key>dsAttrTypeStandard:GroupMembership</key>\n\t<array>\n\t\t<string>ann</string>\n\t\t<string>b&amp;b</string>\n\t</array>\n"
+		"</dict>\n</plist>\n");
+	CHECK(out && strcmp(out, want) == 0);
+	free(out);
+	g.nmembers = 0;
+	g.members = NULL;
+	CHECK_ERR(ODS_OK, ods_record_render_group(&g, &out, &len));
+	CHECK(strstr(out, "<key>dsAttrTypeStandard:GroupMembership</key>\n\t<array/>\n</dict>"));
+	free(out);
+	g.nmembers = 1; /* members NULL */
+	CHECK_ERR(ODS_E_INVALID_FIELD, ods_record_render_group(&g, &out, &len));
+}
+
+static void refusals(void) {
+	char* out = NULL;
+	size_t len = 0;
+	const char* bad_names[] = {"", ".a", "a/b", "a\nb", "a\x7f" "b", "/"};
+	for (size_t i = 0; i < sizeof(bad_names) / sizeof(*bad_names); ++i) {
+		ods_user_t u = user("x");
+		snprintf(u.name, sizeof(u.name), "%s", bad_names[i]);
+		CHECK_ERR(ODS_E_INVALID_NAME, ods_record_render_user(&u, &out, &len));
+	}
+	ods_user_t u = user("x");
+	memset(u.name, 'n', ODS_RECORD_NAME_MAX + 1); /* '.' + name + ".plist.tmp" would not fit a file name */
+	u.name[ODS_RECORD_NAME_MAX + 1] = '\0';
+	CHECK_ERR(ODS_E_TOO_LONG, ods_record_render_user(&u, &out, &len));
+	u.name[ODS_RECORD_NAME_MAX] = '\0';
+	CHECK_ERR(ODS_OK, ods_record_render_user(&u, &out, &len));
+	free(out);
+
+	/* Strings that are not XML 1.0 text are refused, never written. */
+	const char* bad_text[] = {"a\x01" "b", "a\tb", "a\xff" "b", "a\xc0\x80" "b", "a\xe0\x80\x80" "b", "a\xf0\x80\x80\x80" "b", "a\xed\xa0\x80" "b", "a\xef\xbf\xbe" "b",
+		"a\xf4\x90\x80\x80" "b", "a\xe2\x82", "a\x7f" "b", "a\xc2"};
+	for (size_t i = 0; i < sizeof(bad_text) / sizeof(*bad_text); ++i) {
+		u = user("x");
+		snprintf(u.realname, sizeof(u.realname), "%s", bad_text[i]);
+		CHECK_ERR(ODS_E_INVALID_FIELD, ods_record_render_user(&u, &out, &len));
+	}
+	/* A member that is not XML text refuses the group. */
+	char m[1][ODS_NAME_SIZE] = {"a\x01"};
+	ods_group_t g;
+	memset(&g, 0, sizeof(g));
+	strcpy(g.name, "g");
+	strcpy(g.uuid, UUID_A);
+	g.members = m;
+	g.nmembers = 1;
+	CHECK_ERR(ODS_E_INVALID_FIELD, ods_record_render_group(&g, &out, &len));
+	/* Output over the loader's limit is refused, and exactly at the limit is not. Members of 255 'x' take 275
+	 * bytes each; two members of adjustable length pad the file to the exact size. */
+	static char big[4200][ODS_NAME_SIZE];
+	for (size_t i = 0; i < 4200; ++i) memset(big[i], 'x', 255);
+	g.members = big;
+	g.nmembers = 4200;
+	CHECK_ERR(ODS_E_TOO_LONG, ods_record_render_group(&g, &out, &len));
+	size_t empty_len[2];
+	for (size_t k = 1; k <= 2; ++k) {
+		big[0][0] = '\0';
+		big[1][0] = '\0';
+		g.nmembers = k;
+		CHECK_ERR(ODS_OK, ods_record_render_group(&g, &out, &len));
+		free(out);
+		empty_len[k - 1] = len;
+	}
+	memset(big[0], 'x', 255);
+	memset(big[1], 'x', 255);
+	size_t e = empty_len[1] - empty_len[0]; /* the markup of one member */
+	size_t fixed = empty_len[0] - e; /* everything else */
+	size_t full = e + 255;
+	size_t j = (ODS_DSLOCAL_FILE_MAX - fixed) / full - 1; /* full members; two padded ones follow */
+	size_t rest = ODS_DSLOCAL_FILE_MAX - fixed - j * full - 2 * e; /* the text of the padded two */
+	CHECK(rest >= 255 && rest <= 510);
+	size_t a = rest > 255 ? 255 : rest, b2 = rest - a;
+	memset(big[j], 'x', a);
+	big[j][a] = '\0';
+	memset(big[j + 1], 'x', b2);
+	big[j + 1][b2] = '\0';
+	g.nmembers = j + 2;
+	CHECK_ERR(ODS_OK, ods_record_render_group(&g, &out, &len));
+	CHECK(len == ODS_DSLOCAL_FILE_MAX);
+	free(out);
+	big[j + 1][b2] = 'x';
+	big[j + 1][b2 + 1] = '\0';
+	CHECK_ERR(ODS_E_TOO_LONG, ods_record_render_group(&g, &out, &len));
+}
+
+int main(void) {
+	render_user();
+	render_group();
+	refusals();
+	return finish("record_write-test");
+}

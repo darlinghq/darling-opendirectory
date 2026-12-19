@@ -30,8 +30,6 @@
 
 #include "dslocal.h"
 
-#define DSLOCAL_FILE_MAX (1u << 20)
-
 /* A CFDictionary of CFArrays of CFStrings as an ods_dsdict_t. Strings are copied into a table of
  * malloc'd UTF-8 buffers when the dictionary is built, so the accessors hand out stable pointers. */
 typedef struct {
@@ -130,17 +128,17 @@ ods_err_t odd_dslocal_load(const char* path, const char* file_name, bool is_grou
 	if (fd < 0) { *reason = "cannot open (missing or a symlink)"; return ODS_E_INVALID_FIELD; }
 	struct stat st;
 	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); *reason = "not a regular file"; return ODS_E_INVALID_FIELD; }
-	char* buf = malloc(DSLOCAL_FILE_MAX + 1);
+	char* buf = malloc(ODS_DSLOCAL_FILE_MAX + 1);
 	size_t len = 0;
-	while (buf && len <= DSLOCAL_FILE_MAX) {
-		ssize_t r = read(fd, buf + len, DSLOCAL_FILE_MAX + 1 - len);
+	while (buf && len <= ODS_DSLOCAL_FILE_MAX) {
+		ssize_t r = read(fd, buf + len, ODS_DSLOCAL_FILE_MAX + 1 - len);
 		if (r < 0 && errno == EINTR) continue;
 		if (r <= 0) break;
 		len += (size_t)r;
 	}
 	close(fd);
 	if (!buf) return ODS_E_NOMEM;
-	if (len > DSLOCAL_FILE_MAX) { free(buf); *reason = "file too large"; return ODS_E_TOO_LONG; }
+	if (len > ODS_DSLOCAL_FILE_MAX) { free(buf); *reason = "file too large"; return ODS_E_TOO_LONG; }
 
 	CFDataRef data = CFDataCreate(kCFAllocatorDefault, (const UInt8*)buf, (CFIndex)len);
 	free(buf);

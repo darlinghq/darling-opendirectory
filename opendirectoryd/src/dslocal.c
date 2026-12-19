@@ -23,18 +23,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Attribute names are the string values of the public CFOpenDirectory constants
- * (CFOpenDirectory/src/constants.c: kODAttributeType RecordName :243, UniqueID :175, PrimaryGroupID :141,
- * FullName :105, NFSHomeDirectory :127, UserShell :178, GUID :111, GroupMembership :210). */
-#define K_NAME "dsAttrTypeStandard:RecordName"
-#define K_UID "dsAttrTypeStandard:UniqueID"
-#define K_GID "dsAttrTypeStandard:PrimaryGroupID"
-#define K_REALNAME "dsAttrTypeStandard:RealName"
-#define K_HOME "dsAttrTypeStandard:NFSHomeDirectory"
-#define K_SHELL "dsAttrTypeStandard:UserShell"
-#define K_UUID "dsAttrTypeStandard:GeneratedUID"
-#define K_MEMBERS "dsAttrTypeStandard:GroupMembership"
-
 #define ONE 1
 #define ANY (-2) /* zero or more values */
 
