@@ -120,6 +120,9 @@ typedef enum {
  *    Add refuses when a value exists, Remove needs the current value (else ODS_API_VALUE_NOT_FOUND; an optional
  *    attribute that is not set is a no-op success) and refuses to empty a required attribute; a required attribute
  *    is never set to an empty value;
+ *  - GroupMembership (groups) is a list of user names, which need not exist: Set replaces the list (none empties
+ *    it; a name twice is a schema error), Add appends one name and refuses a name already there, Remove takes one
+ *    name that must be there (else ODS_API_VALUE_NOT_FOUND; from an empty list it is a no-op success);
  *  - Password accepts only "*" and stores nothing (real passwords are later work); RecordName accepts only its
  *    current value, a rename is ODS_API_PERMISSION.
  * A record that is not a directory record is ODS_API_NO_LONGER_EXISTS. A change that alters nothing writes nothing.

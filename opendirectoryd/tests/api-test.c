@@ -497,6 +497,117 @@ static void change_user_ids(const char* base) {
 	fx_free(&fx);
 }
 
+static ods_err_t counting_group(const char* dir, const ods_group_t* g) { ++writes; return ods_record_write_group(dir, g); }
+
+static ods_api_status_t change_many(fixture_t* fx, const char* name, ods_attr_op_t op, const char* attr, const char* const* vals, size_t n, ods_api_result_t* r) {
+	ods_api_change_attribute(&fx->env, &fx->world, 0, ODS_REC_GROUP, name, op, attr, vals, n, r);
+	return r->status;
+}
+
+static void change_group_attrs(const char* base) {
+	fixture_t fx;
+	fx_init(&fx, base, "flat:*:700:20:f:/h:/bin/sh\n", "staff:*:20:flat\n");
+	ods_api_result_t r;
+	CHECK(create(&fx, 0, ODS_REC_GROUP, "team", &r) == ODS_API_OK && r.group.gid == 501);
+	ods_api_result_free(&r);
+	CHECK(create(&fx, 0, ODS_REC_GROUP, "other", &r) == ODS_API_OK);
+	ods_api_result_free(&r);
+	CHECK(create(&fx, 0, USER, "ann", &r) == ODS_API_OK);
+	char ann_uuid[ODS_UUID_SIZE];
+	strcpy(ann_uuid, r.user.uuid);
+	fx.env.write_group = counting_group;
+	writes = 0;
+#define G(name, op, attr, v1, v2) (ods_api_result_free(&r), change(&fx, 0, ODS_REC_GROUP, name, op, attr, v1, v2, &r))
+	const ods_group_t* g;
+
+	/* Membership: Set replaces, Add appends, Remove takes one. */
+	CHECK(G("team", SET, K_MEMBERS, "ann", "flat") == ODS_API_OK && r.group.nmembers == 2);
+	ods_api_result_free(&r);
+	g = ods_store_group_by_name(&fx.world.store, "team");
+	CHECK(g && g->nmembers == 2 && !strcmp(g->members[0], "ann") && !strcmp(g->members[1], "flat") && writes == 1);
+	int32_t out[8];
+	size_t cnt = 0;
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&fx.world.store, "ann", NULL, out, 8, &cnt));
+	CHECK(cnt == 1 && out[0] == 501);
+	CHECK(G("team", SET, K_MEMBERS, "ann", "flat") == ODS_API_OK && writes == 1); /* same list: nothing written */
+	ods_api_result_free(&r);
+	CHECK(G("team", ADD, K_MEMBERS, "bob", NULL) == ODS_API_OK && r.group.nmembers == 3 && !strcmp(r.group.members[2], "bob"));
+	ods_api_result_free(&r);
+	CHECK(G("team", ADD, K_MEMBERS, "bob", NULL) == ODS_API_VALUE_SCHEMA && r.info && strstr(r.info, "already a member"));
+	CHECK(G("team", ADD, K_MEMBERS, "a/b", NULL) == ODS_API_VALUE_SCHEMA);
+	char longname[ODS_NAME_SIZE + 40];
+	memset(longname, 'n', sizeof(longname) - 1);
+	longname[sizeof(longname) - 1] = '\0';
+	CHECK(G("team", ADD, K_MEMBERS, longname, NULL) == ODS_API_VALUE_SCHEMA && strstr(r.info, "too long"));
+	CHECK(G("team", SET, K_MEMBERS, longname, NULL) == ODS_API_VALUE_SCHEMA && strstr(r.info, "too long"));
+	CHECK(G("team", ADD, K_MEMBERS, NULL, NULL) == ODS_API_VALUE_SCHEMA);
+	CHECK(G("team", ADD, K_MEMBERS, "x", "y") == ODS_API_VALUE_SCHEMA);
+	CHECK(G("team", SET, K_MEMBERS, "x", "x") == ODS_API_VALUE_SCHEMA && strstr(r.info, "same user twice")); /* duplicates in a Set */
+	CHECK(G("team", REMOVE, K_MEMBERS, "zzz", NULL) == ODS_API_VALUE_NOT_FOUND);
+	CHECK(G("team", REMOVE, K_MEMBERS, "ann", NULL) == ODS_API_OK && r.group.nmembers == 2 && !strcmp(r.group.members[0], "flat"));
+	ods_api_result_free(&r);
+	CHECK(writes == 3);
+	CHECK(G("team", SET, K_MEMBERS, NULL, NULL) == ODS_API_OK && r.group.nmembers == 0 && r.group.members == NULL);
+	int w1 = writes;
+	CHECK(G("team", REMOVE, K_MEMBERS, "ann", NULL) == ODS_API_OK && writes == w1); /* empty list: nothing to remove */
+	CHECK(G("team", SET, K_MEMBERS, "solo", NULL) == ODS_API_OK);
+	CHECK(G("team", REMOVE, K_MEMBERS, "ann", NULL) == ODS_API_VALUE_NOT_FOUND); /* a list without that name */
+	CHECK(G("team", SET, K_MEMBERS, NULL, NULL) == ODS_API_OK);
+	/* The size limit. */
+	static char names[ODS_MEMBERS_MAX + 1][8];
+	const char* list[ODS_MEMBERS_MAX + 1];
+	for (size_t i = 0; i <= ODS_MEMBERS_MAX; ++i) { snprintf(names[i], sizeof(names[i]), "m%zu", i); list[i] = names[i]; }
+	CHECK(change_many(&fx, "team", SET, K_MEMBERS, list, ODS_MEMBERS_MAX, &r) == ODS_API_OK && r.group.nmembers == ODS_MEMBERS_MAX);
+	ods_api_result_free(&r);
+	CHECK(G("team", ADD, K_MEMBERS, "one-more", NULL) == ODS_API_VALUE_SCHEMA);
+	CHECK(change_many(&fx, "team", SET, K_MEMBERS, list, ODS_MEMBERS_MAX + 1, &r) == ODS_API_VALUE_SCHEMA);
+	CHECK(G("team", SET, K_MEMBERS, NULL, NULL) == ODS_API_OK);
+
+	/* Ids and uuids, shared rules with users. */
+	CHECK(G("team", SET, K_GID, "600", NULL) == ODS_API_OK && r.group.gid == 600);
+	CHECK(G("team", SET, K_GID, "20", NULL) == ODS_API_VALUE_SCHEMA); /* flat staff */
+	CHECK(G("team", SET, K_GID, "x", NULL) == ODS_API_VALUE_SCHEMA);
+	CHECK(G("team", SET, K_GID, "502", NULL) == ODS_API_VALUE_SCHEMA); /* other */
+	CHECK(G("team", ADD, K_GID, "7", NULL) == ODS_API_VALUE_SCHEMA);
+	CHECK(G("team", SET, K_UUID, ann_uuid, NULL) == ODS_API_VALUE_SCHEMA); /* a user's uuid */
+	CHECK(G("team", SET, K_UUID, "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", NULL) == ODS_API_OK && !strcmp(r.group.uuid, "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"));
+	/* Password, RecordName, unknown names, other kinds' attributes. */
+	CHECK(G("team", SET, K_PASSWORD, "*", NULL) == ODS_API_OK && G("team", SET, K_PASSWORD, "pw", NULL) == ODS_API_VALUE_SCHEMA);
+	CHECK(G("team", SET, K_NAME, "team", NULL) == ODS_API_OK && G("team", SET, K_NAME, "crew", NULL) == ODS_API_PERMISSION);
+	CHECK(G("team", SET, "dsAttrTypeStandard:Foo", "x", NULL) == ODS_API_UNKNOWN_ATTRIBUTE);
+	CHECK(G("team", SET, K_REALNAME, "x", NULL) == ODS_API_UNKNOWN_ATTRIBUTE); /* a user attribute */
+	CHECK(G("team", SET, K_REALNAME, NULL, NULL) == ODS_API_OK); /* deleting it is a no-op */
+	CHECK(change(&fx, 0, USER, "ann", SET, K_MEMBERS, "x", NULL, &r) == ODS_API_UNKNOWN_ATTRIBUTE); /* a group attribute */
+	CHECK(G("staff", SET, K_MEMBERS, "x", NULL) == ODS_API_NO_LONGER_EXISTS); /* a flat group */
+	CHECK(G("nobody", SET, K_MEMBERS, "x", NULL) == ODS_API_NO_LONGER_EXISTS);
+	CHECK(G("nobody", SET, "dsAttrTypeStandard:Foo", "x", NULL) == ODS_API_NO_LONGER_EXISTS);
+	CHECK(ods_store_group_by_name(&fx.world.store, "team")->gid == 600);
+
+	/* The gid of a group that a flat account shadows is still taken. */
+	CHECK(create(&fx, 0, ODS_REC_GROUP, "late", &r) == ODS_API_OK);
+	char gid[16];
+	snprintf(gid, sizeof(gid), "%d", r.group.gid);
+	ods_api_result_free(&r);
+	put_file(fx.group, "staff:*:20:flat\nlate:*:900:\n");
+	CHECK(G("team", SET, K_GID, gid, NULL) == ODS_API_VALUE_SCHEMA);
+	CHECK(ods_store_has_group(&fx.world.store, "late") && ods_store_group_by_name(&fx.world.store, "late") == NULL);
+
+	/* A failed write leaves the old members. */
+	CHECK(G("team", SET, K_MEMBERS, "keep", NULL) == ODS_API_OK);
+	ods_api_result_free(&r);
+	fx.env.write_group = failing_group;
+	CHECK(G("team", ADD, K_MEMBERS, "lost", NULL) == ODS_API_PLUGIN && r.info);
+	g = ods_store_group_by_name(&fx.world.store, "team");
+	CHECK(g && g->nmembers == 1 && !strcmp(g->members[0], "keep"));
+	bool changed;
+	CHECK(ods_world_refresh(&fx.world, &changed) == ODS_OK);
+	g = ods_store_group_by_name(&fx.world.store, "team");
+	CHECK(g && g->nmembers == 1 && !strcmp(g->members[0], "keep"));
+#undef G
+	ods_api_result_free(&r);
+	fx_free(&fx);
+}
+
 /* A flat set that failed to load refuses writes. */
 static void unavailable(const char* base) {
 	fixture_t fx;
@@ -606,6 +717,7 @@ int main(int argc, char** argv) {
 	unavailable(argv[1]);
 	change_user_text(argv[1]);
 	change_user_ids(argv[1]);
+	change_group_attrs(argv[1]);
 	delete_records(argv[1]);
 	delete_shadowed(argv[1]);
 	return finish("api-test");

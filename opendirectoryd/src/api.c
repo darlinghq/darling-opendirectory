@@ -197,7 +197,7 @@ void ods_api_delete_record(const ods_api_env_t* env, ods_world_t* w, uid_t euid,
 }
 
 /* The attributes a change may touch. */
-typedef enum { F_TEXT, F_ID, F_PASSWORD, F_NAME } attr_type_t;
+typedef enum { F_TEXT, F_ID, F_PASSWORD, F_NAME, F_MEMBERS } attr_type_t;
 typedef struct {
 	const char* key;
 	ods_rec_kind_t kind;
@@ -207,7 +207,13 @@ typedef struct {
 } attr_t;
 
 #define USER_ATTR(key, type, field, optional) {key, ODS_REC_USER, type, offsetof(ods_user_t, field), sizeof(((ods_user_t*)0)->field), optional}
+#define GROUP_ATTR(key, type, field, optional) {key, ODS_REC_GROUP, type, offsetof(ods_group_t, field), sizeof(((ods_group_t*)0)->field), optional}
 static const attr_t attrs[] = {
+	GROUP_ATTR(K_NAME, F_NAME, name, false),
+	GROUP_ATTR(K_GID, F_ID, gid, false),
+	GROUP_ATTR(K_UUID, F_TEXT, uuid, false),
+	GROUP_ATTR(K_MEMBERS, F_MEMBERS, members, true),
+	{K_PASSWORD, ODS_REC_GROUP, F_PASSWORD, 0, 0, true},
 	USER_ATTR(K_NAME, F_NAME, name, false),
 	USER_ATTR(K_UID, F_ID, uid, false),
 	USER_ATTR(K_GID, F_ID, gid, false),
@@ -224,10 +230,41 @@ static const attr_t* find_attr(ods_rec_kind_t kind, const char* key) {
 	return NULL;
 }
 
+/* GroupMembership: a list of user names (not required to exist, as the prefix user lives in the flat files). The
+ * record's members array has room for ODS_MEMBERS_MAX names. Duplicates in a Set are refused by the store. */
+static ods_api_status_t apply_members(ods_group_t* g, ods_attr_op_t op, const char* const* v, size_t n, const char** info) {
+	for (size_t i = 0; i < n; ++i)
+		if (strnlen(v[i], ODS_NAME_SIZE) == ODS_NAME_SIZE) { *info = "a member name is too long"; return ODS_API_VALUE_SCHEMA; }
+	if (op == ODS_ATTR_SET) {
+		if (n > ODS_MEMBERS_MAX) { *info = "too many members"; return ODS_API_VALUE_SCHEMA; }
+		for (size_t i = 0; i < n; ++i)
+			for (size_t j = 0; j < i; ++j)
+				if (strcmp(v[i], v[j]) == 0) { *info = "the member list names the same user twice"; return ODS_API_VALUE_SCHEMA; }
+		for (size_t i = 0; i < n; ++i) memcpy(g->members[i], v[i], strlen(v[i]) + 1);
+		g->nmembers = n;
+		return ODS_API_OK;
+	}
+	if (n != 1) { *info = "exactly one member is added or removed at a time"; return ODS_API_VALUE_SCHEMA; }
+	size_t at = 0;
+	while (at < g->nmembers && strcmp(g->members[at], v[0]) != 0) ++at;
+	if (op == ODS_ATTR_ADD) {
+		if (at < g->nmembers) { *info = "already a member"; return ODS_API_VALUE_SCHEMA; }
+		if (g->nmembers >= ODS_MEMBERS_MAX) { *info = "too many members"; return ODS_API_VALUE_SCHEMA; }
+		memcpy(g->members[g->nmembers++], v[0], strlen(v[0]) + 1);
+		return ODS_API_OK;
+	}
+	if (g->nmembers == 0) return ODS_API_OK; /* nothing set, nothing to remove */
+	if (at == g->nmembers) { *info = "not a member"; return ODS_API_VALUE_NOT_FOUND; }
+	memmove(g->members[at], g->members[at + 1], (g->nmembers - at - 1) * sizeof(*g->members));
+	--g->nmembers;
+	return ODS_API_OK;
+}
+
 /* Applies one operation to a copy of the record; *info explains a refusal. */
 static ods_api_status_t apply(const attr_t* a, void* rec, ods_attr_op_t op, const char* const* v, size_t n, const char** info) {
 	if (!a) return ODS_API_OK; /* deleting or removing from an attribute that is not there */
 	char* field = (char*)rec + a->offset;
+	if (a->type == F_MEMBERS) return apply_members(rec, op, v, n, info);
 	if (a->type == F_ID) {
 		/* The same rules on the id's decimal text, converted back afterwards. */
 		attr_t as_text = *a;
@@ -272,32 +309,85 @@ static ods_api_status_t apply(const attr_t* a, void* rec, ods_attr_op_t op, cons
 	return ODS_API_OK;
 }
 
-void ods_api_change_attribute(const ods_api_env_t* env, ods_world_t* w, uid_t euid, ods_rec_kind_t kind, const char* name, ods_attr_op_t op,
-                              const char* attr, const char* const* values, size_t nvalues, ods_api_result_t* r) {
-	memset(r, 0, sizeof(*r));
-	if (!ods_api_authorized(euid)) { fail(r, ODS_API_PERMISSION, "only root may change records"); return; }
-	if (kind != ODS_REC_USER) { fail(r, ODS_API_INVALID_TYPE, "only user attributes can be changed"); return; }
-	if (!refresh(w, r)) return;
+/* Reloads after a changed record file and returns the record; the file stays when the reload fails (outcome unknown). */
+static void finish_change(ods_world_t* w, ods_rec_kind_t kind, const char* name, ods_api_result_t* r) {
+	if (!refresh(w, r)) { r->info = "reloading the directory failed; the record file was written, read it back before retrying"; return; }
+	if (!fetch(w, kind, name, r)) fail(r, ODS_API_PLUGIN, "the changed record was not loaded back");
+}
+
+static void store_refused(ods_api_result_t* r, ods_err_t e) {
+	if (e == ODS_E_DUPLICATE || e == ODS_E_COLLISION) fail(r, ODS_API_VALUE_SCHEMA, "the value is already used by another record or an account");
+	else fail_err(r, e, "the record would be invalid");
+}
+
+static void change_user(const ods_api_env_t* env, ods_world_t* w, const char* name, const attr_t* a, ods_attr_op_t op, const char* const* v, size_t n, ods_api_result_t* r) {
 	const ods_user_t* stored = ods_store_user_by_name(&w->store, name);
 	if (!stored) { fail(r, ODS_API_NO_LONGER_EXISTS, "not a directory record"); return; }
-	const attr_t* a = find_attr(kind, attr);
-	if (!a && op != ODS_ATTR_REMOVE && !(op == ODS_ATTR_SET && nvalues == 0)) { fail(r, ODS_API_UNKNOWN_ATTRIBUTE, "the attribute is not supported"); return; }
-
-	ods_user_t before = *stored, after;
-	memcpy(&after, &before, sizeof(after));
+	ods_user_t before, after;
+	memcpy(&before, stored, sizeof(before));
+	memcpy(&after, stored, sizeof(after));
 	const char* info = NULL;
-	ods_api_status_t st = apply(a, &after, op, values, nvalues, &info);
+	ods_api_status_t st = apply(a, &after, op, v, n, &info);
 	if (st != ODS_API_OK) { fail(r, st, info); return; }
 	if (memcmp(&before, &after, sizeof(before)) != 0) {
 		ods_err_t e = ods_store_replace_user(&w->store, &after);
-		if (e == ODS_E_DUPLICATE || e == ODS_E_COLLISION) { fail(r, ODS_API_VALUE_SCHEMA, "the id or uuid is already used by another record"); return; }
-		if (e) { fail_err(r, e, "the record would be invalid"); return; }
+		if (e) { store_refused(r, e); return; }
 		if ((e = env->write_user(env->users_dir, &after))) {
 			ods_store_replace_user(&w->store, &before);
 			fail_err(r, e, "the record file could not be written");
 			return;
 		}
-		if (!refresh(w, r)) { r->info = "reloading the directory failed; the record file was written, read it back before retrying"; return; }
+	} else if (fetch(w, ODS_REC_USER, name, r)) {
+		return;
 	}
-	if (!fetch(w, kind, name, r)) fail(r, ODS_API_PLUGIN, "the changed record was not loaded back");
+	finish_change(w, ODS_REC_USER, name, r);
+}
+
+static void change_group(const ods_api_env_t* env, ods_world_t* w, const char* name, const attr_t* a, ods_attr_op_t op, const char* const* v, size_t n, ods_api_result_t* r) {
+	const ods_group_t* stored = ods_store_group_by_name(&w->store, name);
+	if (!stored) { fail(r, ODS_API_NO_LONGER_EXISTS, "not a directory record"); return; }
+	/* Both copies own a members array with room for the maximum, so the store's own array is never touched. */
+	ods_group_t before = *stored, after = *stored;
+	before.members = calloc(ODS_MEMBERS_MAX, sizeof(*before.members));
+	after.members = calloc(ODS_MEMBERS_MAX, sizeof(*after.members));
+	if (!before.members || !after.members) { fail(r, ODS_API_PLUGIN, "out of memory"); goto done; }
+	if (stored->nmembers) {
+		memcpy(before.members, stored->members, stored->nmembers * sizeof(*before.members));
+		memcpy(after.members, stored->members, stored->nmembers * sizeof(*after.members));
+	}
+	const char* info = NULL;
+	ods_api_status_t st = apply(a, &after, op, v, n, &info);
+	if (st != ODS_API_OK) { fail(r, st, info); goto done; }
+	bool same = strcmp(before.name, after.name) == 0 && before.gid == after.gid && strcmp(before.uuid, after.uuid) == 0 &&
+	            before.nmembers == after.nmembers && memcmp(before.members, after.members, before.nmembers * sizeof(*before.members)) == 0;
+	if (same && fetch(w, ODS_REC_GROUP, name, r)) goto done;
+	ods_err_t e = ods_store_replace_group(&w->store, &after);
+	if (e) { store_refused(r, e); goto done; }
+	if ((e = env->write_group(env->groups_dir, &after))) {
+		ods_store_replace_group(&w->store, &before);
+		fail_err(r, e, "the record file could not be written");
+		goto done;
+	}
+	finish_change(w, ODS_REC_GROUP, name, r);
+done:
+	free(before.members);
+	free(after.members);
+}
+
+void ods_api_change_attribute(const ods_api_env_t* env, ods_world_t* w, uid_t euid, ods_rec_kind_t kind, const char* name, ods_attr_op_t op,
+                              const char* attr, const char* const* values, size_t nvalues, ods_api_result_t* r) {
+	memset(r, 0, sizeof(*r));
+	if (!ods_api_authorized(euid)) { fail(r, ODS_API_PERMISSION, "only root may change records"); return; }
+	if (kind != ODS_REC_USER && kind != ODS_REC_GROUP) { fail(r, ODS_API_INVALID_TYPE, "only users and groups can be changed"); return; }
+	if (!refresh(w, r)) return;
+	const attr_t* a = find_attr(kind, attr);
+	if (!a && op != ODS_ATTR_REMOVE && !(op == ODS_ATTR_SET && nvalues == 0)) {
+		/* the record must exist for this to be an attribute problem */
+		bool held = kind == ODS_REC_USER ? ods_store_user_by_name(&w->store, name) != NULL : ods_store_group_by_name(&w->store, name) != NULL;
+		if (held) fail(r, ODS_API_UNKNOWN_ATTRIBUTE, "the attribute is not supported");
+		else fail(r, ODS_API_NO_LONGER_EXISTS, "not a directory record");
+		return;
+	}
+	if (kind == ODS_REC_USER) change_user(env, w, name, a, op, values, nvalues, r);
+	else change_group(env, w, name, a, op, values, nvalues, r);
 }
