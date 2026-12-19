@@ -62,6 +62,9 @@ ods_err_t ods_flat_parse_group(ods_flat_t*, const char* text, size_t len);
 /* Lookups are binary searches; a failed set answers true for everything (fail closed). */
 bool ods_flat_has_user(const ods_flat_t*, const char* name, int32_t uid);
 bool ods_flat_has_group(const ods_flat_t*, const char* name, int32_t gid);
+/* Id-only variants of the above, for picking a free id. */
+bool ods_flat_has_uid(const ods_flat_t*, int32_t uid);
+bool ods_flat_has_gid(const ods_flat_t*, int32_t gid);
 /* members is the NUL-separated list of a flat group entry. */
 bool ods_flat_members_has(const char* members, size_t n, const char* name);
 

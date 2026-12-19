@@ -26,6 +26,11 @@
 #define ODS_UUID_SIZE 37
 #define ODS_MEMBERS_MAX 256
 #define ODS_RECORDS_MAX 4096 /* per kind */
+/* A record file is "<name>.plist" and is written through ".<name>.plist.tmp", which must fit a 255-byte file name. */
+#define ODS_FILE_NAME_MAX 255
+#define ODS_TMP_PREFIX "."
+#define ODS_TMP_SUFFIX ".plist.tmp"
+#define ODS_RECORD_NAME_MAX (ODS_FILE_NAME_MAX - (sizeof(ODS_TMP_PREFIX) - 1) - (sizeof(ODS_TMP_SUFFIX) - 1))
 
 typedef struct {
 	char name[ODS_NAME_SIZE];
@@ -68,6 +73,11 @@ const ods_user_t* ods_store_user_by_uuid(const ods_store_t*, const char*);
 const ods_group_t* ods_store_group_by_name(const ods_store_t*, const char*);
 const ods_group_t* ods_store_group_by_gid(const ods_store_t*, int32_t);
 const ods_group_t* ods_store_group_by_uuid(const ods_store_t*, const char*);
+
+/* Lowest id >= min used by no directory record (hidden ones included, they still own a file) and no flat-file account.
+ * ODS_E_FULL when none is left below 2^31. */
+typedef enum { ODS_ID_UID, ODS_ID_GID } ods_id_kind_t;
+ods_err_t ods_store_next_free_id(const ods_store_t*, ods_id_kind_t, int32_t min, int32_t* out);
 
 /* Enumerate in insertion order: start with *cursor = 0, stop on NULL. */
 const ods_user_t* ods_store_next_user(const ods_store_t*, size_t* cursor);

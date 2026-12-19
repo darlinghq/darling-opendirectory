@@ -61,7 +61,7 @@ static void validation_users(void) {
 	CHECK_ERR(ODS_OK, ods_store_add_user(&s, &u));
 	CHECK_ERR(ODS_OK, ods_store_remove_user(&s, "alice"));
 
-	const char* bad[] = {"", "a/b", "a:b", "a\nb", "-x", ".", "..", "a b", "a,b", "a\tb", "a\x01" "b", "a\x7f" "b", " a"};
+	const char* bad[] = {"", "a/b", "a:b", "a\nb", "-x", ".", "..", "a b", "a,b", "a\tb", "a\x01" "b", "a\x7f" "b", " a", ".hidden", "..a", ".a.plist"};
 	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
 		u = user("x", 501, UUID_A);
 		snprintf(u.name, sizeof(u.name), "%s", bad[i]);
@@ -70,15 +70,19 @@ static void validation_users(void) {
 	u = user("a-b.c", 501, UUID_A);
 	CHECK_ERR(ODS_OK, ods_store_add_user(&s, &u));
 	ods_store_remove_user(&s, "a-b.c");
-	u = user("..a", 501, UUID_A);
+	u = user("a.", 501, UUID_A);
 	CHECK_ERR(ODS_OK, ods_store_add_user(&s, &u));
-	ods_store_remove_user(&s, "..a");
+	ods_store_remove_user(&s, "a.");
 
 	u = user("x", 501, UUID_A);
 	memset(u.name, 'n', sizeof(u.name)); /* no NUL: 256 bytes */
 	CHECK_ERR(ODS_E_TOO_LONG, ods_store_add_user(&s, &u));
-	memset(u.name, 'n', 255);
-	u.name[255] = '\0';
+	/* The longest name whose ".<name>.plist.tmp" still fits a 255-byte file name is 244 bytes. */
+	CHECK(ODS_RECORD_NAME_MAX == 244);
+	memset(u.name, 'n', 245);
+	u.name[245] = '\0';
+	CHECK_ERR(ODS_E_TOO_LONG, ods_store_add_user(&s, &u));
+	u.name[244] = '\0';
 	CHECK_ERR(ODS_OK, ods_store_add_user(&s, &u));
 	CHECK(ods_store_user_by_uid(&s, 501) != NULL);
 	ods_store_remove_user(&s, u.name);
@@ -101,6 +105,17 @@ static void validation_users(void) {
 	u = user("x", 5, UUID_A);
 	strcpy(u.shell, "/bin/sh\nevil");
 	CHECK_ERR(ODS_E_INVALID_FIELD, ods_store_add_user(&s, &u));
+	/* Every control character is refused in text fields, not only newline. */
+	const char ctl[] = {'\t', '\r', 0x01, 0x1f, 0x7f};
+	for (size_t i = 0; i < sizeof(ctl); ++i) {
+		u = user("x", 5, UUID_A);
+		snprintf(u.realname, sizeof(u.realname), "A%cB", ctl[i]);
+		CHECK_ERR(ODS_E_INVALID_FIELD, ods_store_add_user(&s, &u));
+	}
+	u = user("x", 5, UUID_A);
+	strcpy(u.realname, "caf\xc3\xa9 <&>");
+	CHECK_ERR(ODS_OK, ods_store_add_user(&s, &u)); /* UTF-8 and XML metacharacters are text, not control */
+	ods_store_remove_user(&s, "x");
 	u = user("x", 5, "not-a-uuid");
 	CHECK_ERR(ODS_E_INVALID_FIELD, ods_store_add_user(&s, &u));
 	u = user("x", 5, "1111111111111111111111111111111111-1");
@@ -487,6 +502,100 @@ static void grouplist_failed(void) {
 	ods_flat_free(&f);
 }
 
+static void next_free_id(void) {
+	ods_store_t s;
+	ods_flat_t f;
+	ods_store_init(&s);
+	ods_flat_init(&f);
+	ods_store_set_flat(&s, &f);
+	int32_t id = -1;
+	CHECK_ERR(ODS_OK, ods_store_next_free_id(&s, ODS_ID_UID, 501, &id));
+	CHECK(id == 501);
+	CHECK_ERR(ODS_E_INVALID_ID, ods_store_next_free_id(&s, ODS_ID_UID, -1, &id));
+
+	const char pw[] = "flat:*:501:20:F:/h:/bin/sh\n";
+	const char gr[] = "flatg:*:700:\n";
+	CHECK_ERR(ODS_OK, ods_flat_parse_passwd(&f, pw, sizeof(pw) - 1));
+	CHECK_ERR(ODS_OK, ods_flat_parse_group(&f, gr, sizeof(gr) - 1));
+	ods_user_t u = user("a", 502, UUID_A);
+	CHECK_ERR(ODS_OK, ods_store_add_user(&s, &u));
+	u = user("c", 504, UUID_C);
+	CHECK_ERR(ODS_OK, ods_store_add_user(&s, &u));
+	ods_group_t g = group("g", 701, UUID_B, NULL, 0);
+	CHECK_ERR(ODS_OK, ods_store_add_group(&s, &g));
+	/* flat 501 and directory 502 are taken, 503 is free; uid and gid sets are separate */
+	CHECK_ERR(ODS_OK, ods_store_next_free_id(&s, ODS_ID_UID, 501, &id));
+	CHECK(id == 503);
+	CHECK_ERR(ODS_OK, ods_store_next_free_id(&s, ODS_ID_UID, 505, &id));
+	CHECK(id == 505);
+	CHECK_ERR(ODS_OK, ods_store_next_free_id(&s, ODS_ID_GID, 700, &id));
+	CHECK(id == 702);
+	CHECK_ERR(ODS_OK, ods_store_next_free_id(&s, ODS_ID_GID, 501, &id));
+	CHECK(id == 501);
+
+	/* A directory record hidden by a flat name still owns its id. */
+	u = user("late", 503, UUID_D);
+	CHECK_ERR(ODS_OK, ods_store_add_user(&s, &u));
+	const char pw2[] = "flat:*:501:20:F:/h:/bin/sh\nlate:*:9000:20:L:/h:/bin/sh\n";
+	ods_flat_clear(&f);
+	CHECK_ERR(ODS_OK, ods_flat_parse_passwd(&f, pw2, sizeof(pw2) - 1));
+	CHECK(ods_store_user_by_name(&s, "late") == NULL);
+	CHECK_ERR(ODS_OK, ods_store_next_free_id(&s, ODS_ID_UID, 503, &id));
+	CHECK(id == 505);
+
+	/* Exhaustion and a failed flat set fail loudly. */
+	CHECK_ERR(ODS_OK, ods_store_next_free_id(&s, ODS_ID_UID, INT32_MAX, &id));
+	CHECK(id == INT32_MAX);
+	u = user("top", INT32_MAX, UUID_B);
+	ods_store_remove_group(&s, "g");
+	/* groups only: more groups than users must all be seen */
+	char (*none)[ODS_NAME_SIZE] = NULL;
+	g = group("g0", 800, "66666666-6666-6666-6666-666666666666", none, 0);
+	CHECK_ERR(ODS_OK, ods_store_add_group(&s, &g));
+	g = group("g1", 801, "77777777-7777-7777-7777-777777777777", none, 0);
+	CHECK_ERR(ODS_OK, ods_store_add_group(&s, &g));
+	g = group("g2", 802, "88888888-8888-8888-8888-888888888888", none, 0);
+	CHECK_ERR(ODS_OK, ods_store_add_group(&s, &g));
+	g = group("g3", 803, "55555555-5555-5555-5555-555555555555", none, 0);
+	CHECK_ERR(ODS_OK, ods_store_add_group(&s, &g));
+	CHECK_ERR(ODS_OK, ods_store_next_free_id(&s, ODS_ID_GID, 800, &id));
+	CHECK(id == 804);
+	CHECK_ERR(ODS_OK, ods_store_add_user(&s, &u));
+	CHECK_ERR(ODS_E_FULL, ods_store_next_free_id(&s, ODS_ID_UID, INT32_MAX, &id));
+	CHECK_ERR(ODS_OK, ods_store_next_free_id(&s, ODS_ID_UID, 0, &id));
+	CHECK(id == 0);
+	f.realloc_fn = always_fails;
+	ods_flat_clear(&f);
+	CHECK_ERR(ODS_E_NOMEM, ods_flat_parse_group(&f, gr, sizeof(gr) - 1));
+	CHECK_ERR(ODS_E_UNAVAILABLE, ods_store_next_free_id(&s, ODS_ID_GID, 501, &id));
+	ods_store_free(&s);
+	ods_flat_free(&f);
+}
+
+/* The create-time name rule must not change lookups: a flat-file user named ".x" keeps its flat groups, and a
+ * group may list it as a member. */
+static void flat_dot_name_lookups(void) {
+	ods_store_t s;
+	ods_flat_t f;
+	ods_store_init(&s);
+	ods_flat_init(&f);
+	ods_store_set_flat(&s, &f);
+	const char pw[] = ".x:*:900:20:X:/h:/bin/sh\n";
+	const char gr[] = "staff:*:20:.x\nteam:*:21:\n";
+	CHECK_ERR(ODS_OK, ods_flat_parse_passwd(&f, pw, sizeof(pw) - 1));
+	CHECK_ERR(ODS_OK, ods_flat_parse_group(&f, gr, sizeof(gr) - 1));
+	char m[1][ODS_NAME_SIZE] = {".x"};
+	ods_group_t g = group("dirteam", 700, UUID_A, m, 1);
+	CHECK_ERR(ODS_OK, ods_store_add_group(&s, &g));
+	int32_t out[4];
+	size_t n = 0;
+	CHECK_ERR(ODS_OK, ods_store_grouplist(&s, ".x", &B20, out, 4, &n));
+	CHECK(n == 2 && out[0] == 20 && out[1] == 700);
+	CHECK_ERR(ODS_E_INVALID_NAME, ods_store_grouplist(&s, "..", &B20, out, 4, &n));
+	ods_store_free(&s);
+	ods_flat_free(&f);
+}
+
 int main(void) {
 	validation_users();
 	validation_groups();
@@ -500,5 +609,7 @@ int main(void) {
 	grouplist();
 	grouplist_no_base();
 	grouplist_failed();
+	next_free_id();
+	flat_dot_name_lookups();
 	return finish("store-test");
 }

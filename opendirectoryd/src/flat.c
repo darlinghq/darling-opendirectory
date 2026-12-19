@@ -229,6 +229,9 @@ bool ods_flat_has_group(const ods_flat_t* f, const char* name, int32_t gid) {
 	return f->failed || flat_has_name(f->group_names, f->ngroup_idx, name) || flat_has_id(f->group_ids, f->ngroup_idx, gid);
 }
 
+bool ods_flat_has_uid(const ods_flat_t* f, int32_t uid) { return f->failed || flat_has_id(f->user_ids, f->nuser_idx, uid); }
+bool ods_flat_has_gid(const ods_flat_t* f, int32_t gid) { return f->failed || flat_has_id(f->group_ids, f->ngroup_idx, gid); }
+
 bool ods_flat_members_has(const char* members, size_t n, const char* name) {
 	for (size_t i = 0; i < n; ++i, members += strlen(members) + 1)
 		if (strcmp(members, name) == 0) return true;

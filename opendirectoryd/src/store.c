@@ -30,10 +30,13 @@
 static ods_err_t check_text(const char* s, size_t size) {
 	size_t n = strnlen(s, size);
 	if (n == size) return ODS_E_TOO_LONG;
-	if (strchr(s, '\n')) return ODS_E_INVALID_FIELD;
+	for (const char* p = s; *p; ++p)
+		if ((unsigned char)*p < ' ' || *p == 0x7f) return ODS_E_INVALID_FIELD; /* keeps XML 1.0 output well formed */
 	return ODS_OK;
 }
 
+/* Lookup sanity: names that could never be a flat-file or directory account. Used for names that are only
+ * searched for (group members, getgrouplist), so a flat-file account that already exists keeps resolving. */
 static ods_err_t check_name(const char* s) {
 	size_t n = strnlen(s, ODS_NAME_SIZE);
 	if (n == ODS_NAME_SIZE) return ODS_E_TOO_LONG;
@@ -41,6 +44,15 @@ static ods_err_t check_name(const char* s) {
 	for (const char* p = s; *p; ++p)
 		if ((unsigned char)*p <= ' ' || *p == 0x7f || *p == '/' || *p == ':' || *p == ',') return ODS_E_INVALID_NAME;
 	return ODS_OK;
+}
+
+/* The rule for creating a directory record, whose name is also its file name: a leading '.' is refused because
+ * the loader ignores such files (DSLOCAL-FORMAT.md), and the temp name must fit a file name (ODS_RECORD_NAME_MAX). */
+static ods_err_t check_record_name(const char* s) {
+	ods_err_t e = check_name(s);
+	if (e) return e;
+	if (s[0] == '.') return ODS_E_INVALID_NAME;
+	return strlen(s) > ODS_RECORD_NAME_MAX ? ODS_E_TOO_LONG : ODS_OK;
 }
 
 static ods_err_t check_uuid(const char* s) {
@@ -56,7 +68,7 @@ static ods_err_t check_uuid(const char* s) {
 
 static ods_err_t check_user(const ods_user_t* u) {
 	ods_err_t e;
-	if ((e = check_name(u->name))) return e;
+	if ((e = check_record_name(u->name))) return e;
 	if (u->uid < 0 || u->gid < 0) return ODS_E_INVALID_ID;
 	if ((e = check_text(u->realname, sizeof(u->realname)))) return e;
 	if ((e = check_text(u->home, sizeof(u->home)))) return e;
@@ -66,7 +78,7 @@ static ods_err_t check_user(const ods_user_t* u) {
 
 static ods_err_t check_group(const ods_group_t* g) {
 	ods_err_t e;
-	if ((e = check_name(g->name))) return e;
+	if ((e = check_record_name(g->name))) return e;
 	if (g->gid < 0) return ODS_E_INVALID_ID;
 	if (g->nmembers > ODS_MEMBERS_MAX) return ODS_E_TOO_MANY_MEMBERS;
 	if (g->nmembers && !g->members) return ODS_E_INVALID_FIELD;
@@ -186,6 +198,24 @@ ods_err_t ods_store_remove_group(ods_store_t* s, const char* name) {
 	memmove(g, g + 1, (size_t)(s->groups + s->ngroups - (g + 1)) * sizeof(*g));
 	--s->ngroups;
 	return ODS_OK;
+}
+
+ods_err_t ods_store_next_free_id(const ods_store_t* s, ods_id_kind_t kind, int32_t min, int32_t* out) {
+	ods_err_t e = flat_ready(s);
+	if (e) return e;
+	if (min < 0) return ODS_E_INVALID_ID;
+	size_t n = kind == ODS_ID_UID ? s->nusers : s->ngroups;
+	for (int64_t id = min; id <= INT32_MAX; ++id) {
+		bool used = s->flat && (kind == ODS_ID_UID ? ods_flat_has_uid(s->flat, (int32_t)id) : ods_flat_has_gid(s->flat, (int32_t)id));
+		/* Hidden records count: they still own their id and file. */
+		for (size_t i = 0; i < n && !used; ++i)
+			used = (kind == ODS_ID_UID ? s->users[i].uid : s->groups[i].gid) == id;
+		if (!used) {
+			*out = (int32_t)id;
+			return ODS_OK;
+		}
+	}
+	return ODS_E_FULL;
 }
 
 #define LOOKUP(fn, kind, T, arg_t, match) \
