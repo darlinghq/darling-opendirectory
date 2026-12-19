@@ -314,6 +314,30 @@ static void uuid_failure(const char* base) {
 	fx_free(&fx);
 }
 
+static ods_world_t* reload_world;
+static void* no_realloc(void* p, size_t n) { (void)p; (void)n; return NULL; }
+/* Writes the record, then makes the next reload run out of memory. */
+static ods_err_t write_then_oom(const char* dir, const ods_user_t* u) {
+	ods_err_t e = ods_record_write_user(dir, u);
+	reload_world->flat.realloc_fn = no_realloc;
+	return e;
+}
+
+/* The reload after the write fails: the outcome is unknown, so the file stays and the text says to read it back. */
+static void reload_failure_keeps_file(const char* base) {
+	fixture_t fx;
+	fx_init(&fx, base, "root:*:0:0:r:/var/root:/bin/sh\n", "");
+	ods_api_result_t r;
+	reload_world = &fx.world;
+	fx.env.write_user = write_then_oom;
+	CHECK(create(&fx, 0, ODS_REC_USER, "ann", &r) == ODS_API_PLUGIN && r.info && strstr(r.info, "read it back"));
+	CHECK(nfiles(fx.users) == 1);
+	fx.world.flat.realloc_fn = NULL;
+	bool changed;
+	CHECK(ods_world_refresh(&fx.world, &changed) == ODS_OK && ods_store_user_by_name(&fx.world.store, "ann") != NULL);
+	fx_free(&fx);
+}
+
 /* A flat set that failed to load refuses writes. */
 static void unavailable(const char* base) {
 	fixture_t fx;
@@ -419,6 +443,7 @@ int main(int argc, char** argv) {
 	refusals_before_work(argv[1]);
 	write_failure_rolls_back(argv[1]);
 	uuid_failure(argv[1]);
+	reload_failure_keeps_file(argv[1]);
 	unavailable(argv[1]);
 	delete_records(argv[1]);
 	delete_shadowed(argv[1]);
