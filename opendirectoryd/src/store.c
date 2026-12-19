@@ -17,7 +17,9 @@
  * along with Darling.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L // strnlen, strcasecmp under -std=c11
+#endif
 #include "store.h"
 
 #include <stdbool.h>
