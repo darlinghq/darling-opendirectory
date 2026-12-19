@@ -28,9 +28,18 @@
 #include <grp.h>
 #include <string.h>
 #include <uuid/uuid.h>
+#include <notify.h>
+#include <notify_keys.h>
+#include <pthread.h>
 
+#include "dslocal_cf.h"
+#include "libinfo.h"
 #include "log.h"
 #include "rpc.h"
+#include "world.h"
+
+// Libinfo's search-order switch (lookup.subproj/libinfo.c:105-109, search_module.c:101-122). Not in a public header.
+extern void si_search_module_set_flags(const char* name, uint32_t flag);
 
 #define GET_LOG(_name) os_log_t _name ## _get_log(void) { \
 		static dispatch_once_t once_token; \
@@ -57,6 +66,15 @@ GET_LOG(membership);
 #define ODD_MEMBERSHIP_SERVICE_NAME "com.apple.system.opendirectoryd.membership"
 
 #define ODD_MEMBERSHIP_CURRENT_RPC_VERSION 2
+#define ODD_LIBINFO_CURRENT_RPC_VERSION 2 // what Libinfo sends: ds_module.c:_od_rpc_call
+
+// The flat files Libinfo's file module reads (file_module.c:259-261) and the directory store (DSLOCAL-FORMAT.md).
+#define ODD_PASSWD_PATH "/etc/passwd"
+#define ODD_MASTER_PASSWD_PATH "/etc/master.passwd"
+#define ODD_GROUP_PATH "/etc/group"
+#define ODD_DSLOCAL_USERS_DIR "/var/db/dslocal/nodes/Default/users"
+#define ODD_DSLOCAL_GROUPS_DIR "/var/db/dslocal/nodes/Default/groups"
+#define ODD_WATCH_INTERVAL_SECONDS 2
 
 static dispatch_queue_t membership_service_queue = NULL;
 static xpc_connection_t membership_service_listener = NULL;
@@ -301,7 +319,130 @@ static void handle_new_membership_connection(xpc_connection_t connection) {
 	xpc_connection_resume(connection);
 };
 
+// ---- libinfo service ----
+
+static dispatch_queue_t libinfo_service_queue = NULL;
+static xpc_connection_t libinfo_service_listener = NULL;
+static dispatch_source_t libinfo_watch_timer = NULL;
+static pthread_mutex_t world_lock = PTHREAD_MUTEX_INITIALIZER;
+static ods_world_t world;
+
+// Called without world_lock held: notifyd may itself be waiting on this daemon.
+static void post_cache_invalidations(void) {
+	notify_post(kNotifyDSCacheInvalidation);
+	notify_post(kNotifyDSCacheInvalidationUser);
+	notify_post(kNotifyDSCacheInvalidationGroup);
+}
+
+static bool refresh_world_locked(void) {
+	bool changed = false;
+	ods_err_t e = ods_world_refresh(&world, &changed);
+	if (e != ODS_OK) {
+		general_log_error("reloading accounts failed: %s", ods_strerror(e));
+	} else if (changed) {
+		general_log_info("accounts reloaded: %zu directory users, %zu groups, %zu record files refused, flat set %s",
+			world.store.nusers, world.store.ngroups, world.rejected, world.flat.failed ? "FAILED" : "ok");
+	}
+	return changed;
+}
+
+// The pipe reply must come from xpc_dictionary_create_reply (it carries the client's reply port), so the
+// answer built by odd_libinfo_reply is copied into one.
+static void libinfo_send_reply(xpc_object_t request, xpc_object_t answer) {
+	xpc_object_t reply = xpc_dictionary_create_reply(request);
+	if (answer) {
+		xpc_dictionary_apply(answer, ^bool(const char* key, xpc_object_t value) {
+			xpc_dictionary_set_value(reply, key, value);
+			return true;
+		});
+		xpc_release(answer);
+	} else {
+		xpc_dictionary_set_int64(reply, OD_RPC_ERROR, ENOMEM);
+	}
+	xpc_connection_send_message(xpc_dictionary_get_remote_connection(request), reply);
+	xpc_release(reply);
+}
+
+static void handle_libinfo_request(xpc_object_t request) {
+	if (xpc_dictionary_get_int64(request, OD_RPC_VERSION) != ODD_LIBINFO_CURRENT_RPC_VERSION) {
+		membership_reply_with_error(request, EINVAL);
+		return;
+	}
+
+	// Looking at the files before every request is four stat calls and means a change is visible to the
+	// very next lookup; the timer below covers clients that hold cached answers and send nothing.
+	pthread_mutex_lock(&world_lock);
+	bool changed = refresh_world_locked();
+	xpc_object_t answer = odd_libinfo_reply(&world.store, request);
+	pthread_mutex_unlock(&world_lock);
+
+	libinfo_send_reply(request, answer);
+	if (changed) {
+		post_cache_invalidations();
+	}
+}
+
+static void handle_new_libinfo_connection(xpc_connection_t connection) {
+	xpc_connection_set_event_handler(connection, ^(xpc_object_t object) {
+		xpc_type_t type = xpc_get_type(object);
+
+		if (type == XPC_TYPE_DICTIONARY) {
+			handle_libinfo_request(object);
+		} else if (type == XPC_TYPE_ERROR && object != XPC_ERROR_CONNECTION_INVALID) {
+			general_log_error("libinfo connection received XPC error: %@", object);
+		}
+	});
+	xpc_connection_resume(connection);
+}
+
+static void start_libinfo_service(void) {
+	// Libinfo's ds module would send this daemon's own getpw*/getgr* calls (the membership service makes
+	// them) back to this daemon. Flat files only, from the first call on.
+	si_search_module_set_flags("ds", 1);
+
+	ods_world_init(&world, ODD_PASSWD_PATH, ODD_MASTER_PASSWD_PATH, ODD_GROUP_PATH, ODD_DSLOCAL_USERS_DIR, ODD_DSLOCAL_GROUPS_DIR, odd_dslocal_load);
+	refresh_world_locked();
+
+	libinfo_service_queue = dispatch_queue_create(ODD_LIBINFO_SERVICE_NAME, DISPATCH_QUEUE_CONCURRENT);
+	if (!libinfo_service_queue) {
+		abort();
+	}
+
+	libinfo_service_listener = xpc_connection_create_mach_service(ODD_LIBINFO_SERVICE_NAME, libinfo_service_queue, XPC_CONNECTION_MACH_SERVICE_LISTENER);
+	if (!libinfo_service_listener) {
+		abort();
+	}
+
+	xpc_connection_set_event_handler(libinfo_service_listener, ^(xpc_object_t object) {
+		xpc_type_t type = xpc_get_type(object);
+
+		if (type == XPC_TYPE_CONNECTION) {
+			handle_new_libinfo_connection(object);
+		} else if (type == XPC_TYPE_ERROR) {
+			general_log_error("libinfo service listener received XPC error: %@", object);
+		}
+	});
+	xpc_connection_resume(libinfo_service_listener);
+
+	libinfo_watch_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, libinfo_service_queue);
+	if (!libinfo_watch_timer) {
+		abort();
+	}
+	dispatch_source_set_timer(libinfo_watch_timer, dispatch_time(DISPATCH_TIME_NOW, ODD_WATCH_INTERVAL_SECONDS * NSEC_PER_SEC), ODD_WATCH_INTERVAL_SECONDS * NSEC_PER_SEC, NSEC_PER_SEC / 4);
+	dispatch_source_set_event_handler(libinfo_watch_timer, ^{
+		pthread_mutex_lock(&world_lock);
+		bool changed = refresh_world_locked();
+		pthread_mutex_unlock(&world_lock);
+		if (changed) {
+			post_cache_invalidations();
+		}
+	});
+	dispatch_resume(libinfo_watch_timer);
+}
+
 int main(int argc, char** argv) {
+	start_libinfo_service();
+
 	membership_service_queue = dispatch_queue_create(ODD_MEMBERSHIP_SERVICE_NAME, DISPATCH_QUEUE_CONCURRENT);
 	if (!membership_service_queue) {
 		abort();
