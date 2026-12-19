@@ -97,4 +97,10 @@ void ods_api_result_free(ods_api_result_t*);
  * out of memory, the file stays and the info text says so: the outcome is unknown, read it back before retrying. */
 void ods_api_create_record(const ods_api_env_t*, ods_world_t*, uid_t euid, ods_rec_kind_t, const char* name, ods_api_result_t* out);
 
+/* ODRecordDelete for /Local/Default. Only directory records are deleted, including one shadowed by a flat-file
+ * account of the same name (its file goes so it cannot return when the flat entry does; the flat account stays).
+ * A name that is a flat-file account or unknown is ODS_API_NO_LONGER_EXISTS, which tells the client to try the flat files. If the file cannot be removed the call
+ * fails and the record stays. Only status, info and changed of the result are set. */
+void ods_api_delete_record(const ods_api_env_t*, ods_world_t*, uid_t euid, ods_rec_kind_t, const char* name, ods_api_result_t* out);
+
 #endif

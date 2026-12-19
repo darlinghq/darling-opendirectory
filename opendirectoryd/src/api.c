@@ -176,3 +176,20 @@ void ods_api_create_record(const ods_api_env_t* env, ods_world_t* w, uid_t euid,
 	fail(r, ODS_API_PLUGIN, e2 == ODS_OK ? "the written record was not loaded back; its file was removed"
 	                                     : "the written record was not loaded back and its file could not be removed");
 }
+
+void ods_api_delete_record(const ods_api_env_t* env, ods_world_t* w, uid_t euid, ods_rec_kind_t kind, const char* name, ods_api_result_t* r) {
+	memset(r, 0, sizeof(*r));
+	if (!ods_api_authorized(euid)) { fail(r, ODS_API_PERMISSION, "only root may change records"); return; }
+	if (kind != ODS_REC_USER && kind != ODS_REC_GROUP) { fail(r, ODS_API_INVALID_TYPE, "only users and groups can be deleted"); return; }
+	if (!refresh(w, r)) return;
+	bool user = kind == ODS_REC_USER;
+	if (!(user ? ods_store_has_user(&w->store, name) : ods_store_has_group(&w->store, name))) {
+		fail(r, ODS_API_NO_LONGER_EXISTS, "not a directory record");
+		return;
+	}
+	/* The file goes first, so a failure leaves the store untouched; a file that is already gone is the goal reached. */
+	ods_err_t e = env->remove_record(user ? env->users_dir : env->groups_dir, name);
+	if (e != ODS_OK && e != ODS_E_NOT_FOUND) { fail_err(r, e, "the record file could not be removed"); return; }
+	if (!refresh(w, r)) return;
+	if (user ? ods_store_has_user(&w->store, name) : ods_store_has_group(&w->store, name)) fail(r, ODS_API_PLUGIN, "the record is still present after its file was removed");
+}

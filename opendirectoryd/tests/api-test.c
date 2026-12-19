@@ -329,6 +329,84 @@ static void unavailable(const char* base) {
 	fx_free(&fx);
 }
 
+static ods_err_t already_gone(const char* dir, const char* name) {
+	char p[1200];
+	snprintf(p, sizeof(p), "%s/%s.plist", dir, name);
+	unlink(p);
+	return ODS_E_NOT_FOUND;
+}
+static ods_err_t keeps_file(const char* dir, const char* name) { (void)dir; (void)name; return ODS_OK; }
+
+static ods_api_status_t del(fixture_t* fx, uid_t euid, ods_rec_kind_t kind, const char* name, ods_api_result_t* r) {
+	ods_api_delete_record(&fx->env, &fx->world, euid, kind, name, r);
+	return r->status;
+}
+
+static void delete_records(const char* base) {
+	fixture_t fx;
+	fx_init(&fx, base, "root:*:0:0:r:/var/root:/bin/sh\n", "staff:*:20:\n");
+	ods_api_result_t r;
+	CHECK(create(&fx, 0, ODS_REC_USER, "ann", &r) == ODS_API_OK);
+	CHECK(create(&fx, 0, ODS_REC_GROUP, "ann", &r) == ODS_API_OK);
+	ods_api_result_free(&r);
+	CHECK(create(&fx, 0, ODS_REC_USER, "bob", &r) == ODS_API_OK);
+
+	/* Not a directory record: a flat-file account, an unknown name, the other kind. Nothing is touched. */
+	CHECK(del(&fx, 0, ODS_REC_USER, "root", &r) == ODS_API_NO_LONGER_EXISTS && r.info);
+	CHECK(del(&fx, 0, ODS_REC_GROUP, "staff", &r) == ODS_API_NO_LONGER_EXISTS);
+	CHECK(del(&fx, 0, ODS_REC_USER, "nobody", &r) == ODS_API_NO_LONGER_EXISTS);
+	CHECK(del(&fx, 0, ODS_REC_GROUP, "bob", &r) == ODS_API_NO_LONGER_EXISTS);
+	CHECK(nfiles(fx.users) == 2 && nfiles(fx.groups) == 1);
+	/* Refusals before any work. */
+	CHECK(del(&fx, 501, ODS_REC_USER, "ann", &r) == ODS_API_PERMISSION);
+	CHECK(del(&fx, 0, (ods_rec_kind_t)9, "ann", &r) == ODS_API_INVALID_TYPE);
+	CHECK(nfiles(fx.users) == 2);
+
+	/* The user goes, the group of the same name stays; the id is free again. */
+	CHECK(del(&fx, 0, ODS_REC_USER, "ann", &r) == ODS_API_OK && r.changed && r.info == NULL);
+	CHECK(nfiles(fx.users) == 1 && nfiles(fx.groups) == 1);
+	CHECK(ods_store_user_by_name(&fx.world.store, "ann") == NULL && ods_store_group_by_name(&fx.world.store, "ann") != NULL);
+	CHECK(del(&fx, 0, ODS_REC_USER, "ann", &r) == ODS_API_NO_LONGER_EXISTS);
+	CHECK(create(&fx, 0, ODS_REC_USER, "cy", &r) == ODS_API_OK && r.user.uid == 501);
+	CHECK(del(&fx, 0, ODS_REC_GROUP, "ann", &r) == ODS_API_OK && nfiles(fx.groups) == 0 && fx.world.store.ngroups == 0);
+
+	/* A removal failure leaves the record; a file that is already gone counts as deleted. */
+	fx.env.remove_record = failing_remove;
+	CHECK(del(&fx, 0, ODS_REC_USER, "bob", &r) == ODS_API_PLUGIN && r.info && strstr(r.info, "could not be removed"));
+	CHECK(ods_store_user_by_name(&fx.world.store, "bob") != NULL && nfiles(fx.users) == 2);
+	fx.env.remove_record = keeps_file;
+	CHECK(del(&fx, 0, ODS_REC_USER, "bob", &r) == ODS_API_PLUGIN); /* the file is still there: not reported as deleted */
+	CHECK(ods_store_user_by_name(&fx.world.store, "bob") != NULL);
+	fx.env.remove_record = already_gone;
+	CHECK(del(&fx, 0, ODS_REC_USER, "bob", &r) == ODS_API_OK && nfiles(fx.users) == 1);
+	fx_free(&fx);
+}
+
+/* A record shadowed by a flat-file account is still deleted: its file goes, so it cannot return when the flat entry
+ * does, and the flat account stays. */
+static void delete_shadowed(const char* base) {
+	fixture_t fx;
+	fx_init(&fx, base, "", "");
+	ods_api_result_t r;
+	CHECK(create(&fx, 0, ODS_REC_USER, "late", &r) == ODS_API_OK);
+	CHECK(create(&fx, 0, ODS_REC_GROUP, "latg", &r) == ODS_API_OK);
+	ods_api_result_free(&r);
+	put_file(fx.passwd, "late:*:900:20:L:/h:/bin/sh\n");
+	put_file(fx.group, "latg:*:901:\n");
+	CHECK(del(&fx, 0, ODS_REC_USER, "late", &r) == ODS_API_OK && r.changed && r.info == NULL);
+	CHECK(del(&fx, 0, ODS_REC_GROUP, "latg", &r) == ODS_API_OK && r.changed);
+	CHECK(nfiles(fx.users) == 0 && nfiles(fx.groups) == 0);
+	CHECK(!ods_store_has_user(&fx.world.store, "late") && !ods_store_has_group(&fx.world.store, "latg"));
+	CHECK(ods_flat_has_user(&fx.world.flat, "late", -1) && ods_flat_has_group(&fx.world.flat, "latg", -1));
+	/* Now only the flat accounts are left, and the records stay gone when those go. */
+	CHECK(del(&fx, 0, ODS_REC_USER, "late", &r) == ODS_API_NO_LONGER_EXISTS);
+	put_file(fx.passwd, "");
+	put_file(fx.group, "");
+	CHECK(del(&fx, 0, ODS_REC_USER, "late", &r) == ODS_API_NO_LONGER_EXISTS);
+	CHECK(ods_store_user_by_name(&fx.world.store, "late") == NULL && ods_store_group_by_name(&fx.world.store, "latg") == NULL);
+	fx_free(&fx);
+}
+
 int main(int argc, char** argv) {
 	if (argc != 2) { fprintf(stderr, "usage: api-test DIR\n"); return 2; }
 	authorization();
@@ -342,5 +420,7 @@ int main(int argc, char** argv) {
 	write_failure_rolls_back(argv[1]);
 	uuid_failure(argv[1]);
 	unavailable(argv[1]);
+	delete_records(argv[1]);
+	delete_shadowed(argv[1]);
 	return finish("api-test");
 }
