@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <dirent.h>
@@ -187,6 +188,26 @@ static bool records_changed(const ods_world_t* w) {
 	return false;
 }
 
+/* File systems stamp mtime from a coarse clock, so two changes within one tick give a directory the same
+ * signature. Before loading something that has only just changed, wait until a later change must get a new one. */
+#define SETTLE_NSEC 20000000L
+
+static bool just_changed(const ods_sig_t* s) {
+	struct timespec now;
+	if (!s->present || clock_gettime(CLOCK_REALTIME, &now) != 0) return false;
+	long long age = ((long long)now.tv_sec - (long long)s->sec) * 1000000000LL + (now.tv_nsec - (long long)s->nsec);
+	return age > -SETTLE_NSEC && age < SETTLE_NSEC;
+}
+
+static void settle(ods_world_t* w, ods_sig_t now[ODS_WATCH_COUNT]) {
+	bool wait = false;
+	for (int i = 0; i < ODS_WATCH_COUNT; ++i) wait = wait || just_changed(&now[i]);
+	if (!wait) return;
+	struct timespec ts = {0, SETTLE_NSEC};
+	while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+	for (int i = 0; i < ODS_WATCH_COUNT; ++i) now[i] = sig_of(w->path[i]);
+}
+
 static ods_err_t refresh_all(ods_world_t* w, bool* changed) {
 	ods_sig_t now[ODS_WATCH_COUNT];
 	bool differs = !w->loaded;
@@ -197,6 +218,7 @@ static ods_err_t refresh_all(ods_world_t* w, bool* changed) {
 	differs = differs || records_changed(w);
 	*changed = differs;
 	if (!differs) return ODS_OK;
+	settle(w, now);
 
 	/* Signatures were taken before the reads: a write in between is seen again on the next refresh. */
 	memcpy(w->sig, now, sizeof(now));
