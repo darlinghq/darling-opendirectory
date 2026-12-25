@@ -40,12 +40,20 @@ typedef struct {
 } cfdict_t;
 
 /* ODS_E_NOMEM only when malloc fails; a string CoreFoundation cannot convert (a binary plist can hold an unpaired
- * surrogate, which CF does not validate on load) is ODS_E_INVALID_FIELD. */
+ * surrogate, which CF does not validate on load) or one containing an embedded NUL is ODS_E_INVALID_FIELD. */
 static ods_err_t utf8(CFStringRef s, char** out) {
-	CFIndex size = CFStringGetMaximumSizeForEncoding(CFStringGetLength(s), kCFStringEncodingUTF8) + 1;
+	CFIndex slen = CFStringGetLength(s);
+	CFIndex size = CFStringGetMaximumSizeForEncoding(slen, kCFStringEncodingUTF8) + 1;
+	CFIndex used = 0;
 	*out = malloc((size_t)size);
 	if (!*out) return ODS_E_NOMEM;
-	if (!CFStringGetCString(s, *out, size, kCFStringEncodingUTF8)) {
+	if (CFStringGetBytes(s, CFRangeMake(0, slen), kCFStringEncodingUTF8, 0, false, (UInt8*)*out, size - 1, &used) != slen) {
+		free(*out);
+		*out = NULL;
+		return ODS_E_INVALID_FIELD;
+	}
+	(*out)[used] = '\0';
+	if (strlen(*out) != (size_t)used) {
 		free(*out);
 		*out = NULL;
 		return ODS_E_INVALID_FIELD;
@@ -130,14 +138,17 @@ ods_err_t odd_dslocal_load(const char* path, const char* file_name, bool is_grou
 	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); *reason = "not a regular file"; return ODS_E_INVALID_FIELD; }
 	char* buf = malloc(ODS_DSLOCAL_FILE_MAX + 1);
 	size_t len = 0;
+	bool read_err = false;
 	while (buf && len <= ODS_DSLOCAL_FILE_MAX) {
 		ssize_t r = read(fd, buf + len, ODS_DSLOCAL_FILE_MAX + 1 - len);
 		if (r < 0 && errno == EINTR) continue;
-		if (r <= 0) break;
+		if (r < 0) { read_err = true; break; }
+		if (r == 0) break;
 		len += (size_t)r;
 	}
 	close(fd);
 	if (!buf) return ODS_E_NOMEM;
+	if (read_err) { free(buf); *reason = "read error"; return ODS_E_IO; }
 	if (len > ODS_DSLOCAL_FILE_MAX) { free(buf); *reason = "file too large"; return ODS_E_TOO_LONG; }
 
 	CFDataRef data = CFDataCreate(kCFAllocatorDefault, (const UInt8*)buf, (CFIndex)len);

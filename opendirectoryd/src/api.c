@@ -107,7 +107,7 @@ static bool refresh(ods_world_t* w, ods_api_result_t* r) {
 }
 
 /* Copies the stored record of this name into the result; false when there is none (the file was not loaded back). */
-static bool fetch(ods_world_t* w, ods_rec_kind_t kind, const char* name, ods_api_result_t* r) {
+static bool fetch(ods_world_t* w, ods_rec_kind_t kind, const char* name, bool written, ods_api_result_t* r) {
 	if (kind == ODS_REC_USER) {
 		const ods_user_t* u = ods_store_user_by_name(&w->store, name);
 		if (u) r->user = *u;
@@ -119,7 +119,12 @@ static bool fetch(ods_world_t* w, ods_rec_kind_t kind, const char* name, ods_api
 	r->group.members = NULL;
 	if (g->nmembers) {
 		r->group.members = malloc(g->nmembers * sizeof(*g->members));
-		if (!r->group.members) { r->group.nmembers = 0; fail(r, ODS_API_PLUGIN, "out of memory copying the record; the record file was written, read it back before retrying"); return true; }
+		if (!r->group.members) {
+			r->group.nmembers = 0;
+			fail(r, ODS_API_PLUGIN, written ? "out of memory copying the record; the record file was written, read it back before retrying"
+			                                : "out of memory copying the record");
+			return true;
+		}
 		memcpy(r->group.members, g->members, g->nmembers * sizeof(*g->members));
 	}
 	return true;
@@ -169,7 +174,7 @@ void ods_api_create_record(const ods_api_env_t* env, ods_world_t* w, uid_t euid,
 		r->info = "reloading the directory failed; the record file was written, read it back before retrying";
 		return;
 	}
-	if (fetch(w, kind, name, r)) return;
+	if (fetch(w, kind, name, true, r)) return;
 	/* Not visible after the reload (refused by the loader, or a flat account took the name): take the file back out. */
 	ods_err_t e2 = env->remove_record(kind == ODS_REC_USER ? env->users_dir : env->groups_dir, name);
 	bool changed = false;
@@ -312,7 +317,7 @@ static ods_api_status_t apply(const attr_t* a, void* rec, ods_attr_op_t op, cons
 /* Reloads after a changed record file and returns the record; the file stays when the reload fails (outcome unknown). */
 static void finish_change(ods_world_t* w, ods_rec_kind_t kind, const char* name, ods_api_result_t* r) {
 	if (!refresh(w, r)) { r->info = "reloading the directory failed; the record file was written, read it back before retrying"; return; }
-	if (!fetch(w, kind, name, r)) fail(r, ODS_API_PLUGIN, "the changed record was not loaded back");
+	if (!fetch(w, kind, name, true, r)) fail(r, ODS_API_PLUGIN, "the changed record was not loaded back");
 }
 
 static void store_refused(ods_api_result_t* r, ods_err_t e) {
@@ -337,7 +342,7 @@ static void change_user(const ods_api_env_t* env, ods_world_t* w, const char* na
 			fail_err(r, e, "the record file could not be written");
 			return;
 		}
-	} else if (fetch(w, ODS_REC_USER, name, r)) {
+	} else if (fetch(w, ODS_REC_USER, name, false, r)) {
 		return;
 	}
 	finish_change(w, ODS_REC_USER, name, r);
@@ -360,11 +365,14 @@ static void change_group(const ods_api_env_t* env, ods_world_t* w, const char* n
 	if (st != ODS_API_OK) { fail(r, st, info); goto done; }
 	bool same = strcmp(before.name, after.name) == 0 && before.gid == after.gid && strcmp(before.uuid, after.uuid) == 0 &&
 	            before.nmembers == after.nmembers && memcmp(before.members, after.members, before.nmembers * sizeof(*before.members)) == 0;
-	if (same && fetch(w, ODS_REC_GROUP, name, r)) goto done;
+	if (same && fetch(w, ODS_REC_GROUP, name, false, r)) goto done;
 	ods_err_t e = ods_store_replace_group(&w->store, &after);
 	if (e) { store_refused(r, e); goto done; }
 	if ((e = env->write_group(env->groups_dir, &after))) {
-		ods_store_replace_group(&w->store, &before);
+		if (ods_store_replace_group(&w->store, &before) != ODS_OK) {
+			w->loaded = false;
+			memset(w->sig, 0, sizeof(w->sig));
+		}
 		fail_err(r, e, "the record file could not be written");
 		goto done;
 	}

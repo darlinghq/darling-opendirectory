@@ -121,7 +121,7 @@ static bool is_record_name(const char* n) {
 /* Loads every record file of one directory, in name order so enumeration is stable. */
 static ods_err_t load_dir(ods_world_t* w, const char* dir, bool is_group) {
 	DIR* d = opendir(dir);
-	if (!d) return ODS_OK;
+	if (!d) return errno == ENOENT ? ODS_OK : ODS_E_IO;
 	char** names = NULL;
 	size_t n = 0, cap = 0;
 	ods_err_t result = ODS_OK;

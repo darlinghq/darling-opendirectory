@@ -33,6 +33,7 @@
 #include <pthread.h>
 
 #include <opendirectory/odconstants.h>
+#include <opendirectory/odutils.h>
 
 #include "api_cf.h"
 #include "dslocal_cf.h"
@@ -353,7 +354,13 @@ static bool refresh_world_locked(void) {
 // The pipe reply must come from xpc_dictionary_create_reply (it carries the client's reply port), so the
 // answer built by odd_libinfo_reply is copied into one.
 static void libinfo_send_reply(xpc_object_t request, xpc_object_t answer) {
-	xpc_object_t reply = xpc_dictionary_create_reply(request);
+	xpc_connection_t conn = xpc_dictionary_get_remote_connection(request);
+	xpc_object_t reply = conn ? xpc_dictionary_create_reply(request) : NULL;
+	if (!conn || !reply) {
+		if (answer) xpc_release(answer);
+		if (reply) xpc_release(reply);
+		return;
+	}
 	if (answer) {
 		xpc_dictionary_apply(answer, ^bool(const char* key, xpc_object_t value) {
 			xpc_dictionary_set_value(reply, key, value);
@@ -363,7 +370,7 @@ static void libinfo_send_reply(xpc_object_t request, xpc_object_t answer) {
 	} else {
 		xpc_dictionary_set_int64(reply, OD_RPC_ERROR, ENOMEM);
 	}
-	xpc_connection_send_message(xpc_dictionary_get_remote_connection(request), reply);
+	xpc_connection_send_message(conn, reply);
 	xpc_release(reply);
 }
 
@@ -410,23 +417,41 @@ static void record_write_log(const char* dir, int err) {
 }
 
 static void handle_api_request(xpc_object_t request) {
+	xpc_connection_t conn = xpc_dictionary_get_remote_connection(request);
+	xpc_object_t reply = conn ? xpc_dictionary_create_reply(request) : NULL;
+	if (!conn || !reply) {
+		if (reply) xpc_release(reply);
+		return;
+	}
+
 	size_t length = 0;
 	const void* bytes = xpc_dictionary_get_data(request, kODXPCMessageRequest, &length);
-	// No copy: the codec refuses oversize data before it looks at the bytes.
-	CFDataRef data = bytes ? CFDataCreateWithBytesNoCopy(NULL, bytes, length, kCFAllocatorNull) : NULL;
 	CFDataRef reply_data = NULL;
 	bool changed = false;
+	bool reloaded = false;
 	uint64_t code;
 
-	// (uid_t)-1 when the peer's euid is unknown: refused by ods_api_authorized.
-	uid_t euid = xpc_connection_get_euid(xpc_dictionary_get_remote_connection(request));
+	if (length > SCHEMA_MAX_REQUEST_BYTES) {
+		CFStringRef msg = CFSTR("request too large");
+		CFDictionaryRef err = schema_construct_result(CFSTR("error"), 2, msg, msg);
+		if (err) {
+			reply_data = CFPropertyListCreateData(NULL, err, kCFPropertyListBinaryFormat_v1_0, 0, NULL);
+			CFRelease(err);
+		}
+		code = reply_data ? ODD_OD_NOT_SUPPORTED : ODD_OD_DAEMON;
+	} else {
+		// No copy: length is already bounded by SCHEMA_MAX_REQUEST_BYTES above.
+		CFDataRef data = bytes ? CFDataCreateWithBytesNoCopy(NULL, bytes, (CFIndex)length, kCFAllocatorNull) : NULL;
+		// (uid_t)-1 when the peer's euid is unknown: refused by ods_api_authorized.
+		uid_t euid = xpc_connection_get_euid(conn);
 
-	pthread_mutex_lock(&world_lock);
-	bool reloaded = refresh_world_locked();
-	code = odd_api_handle(&api_env, &world, euid, data, &reply_data, &changed);
-	pthread_mutex_unlock(&world_lock);
-	if (data) {
-		CFRelease(data);
+		pthread_mutex_lock(&world_lock);
+		reloaded = refresh_world_locked();
+		code = odd_api_handle(&api_env, &world, euid, data, &reply_data, &changed);
+		pthread_mutex_unlock(&world_lock);
+		if (data) {
+			CFRelease(data);
+		}
 	}
 
 	// Before the reply, so the client that just changed a record finds the caches already invalidated.
@@ -434,13 +459,12 @@ static void handle_api_request(xpc_object_t request) {
 		post_cache_invalidations();
 	}
 
-	xpc_object_t reply = xpc_dictionary_create_reply(request);
 	if (reply_data) {
 		xpc_dictionary_set_data(reply, kODXPCReplyData, CFDataGetBytePtr(reply_data), CFDataGetLength(reply_data));
 		CFRelease(reply_data);
 	}
 	xpc_dictionary_set_uint64(reply, kODXPCReplyError, code);
-	xpc_connection_send_message(xpc_dictionary_get_remote_connection(request), reply);
+	xpc_connection_send_message(conn, reply);
 	xpc_release(reply);
 }
 

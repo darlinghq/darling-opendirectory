@@ -67,50 +67,57 @@ static bool kind_of(const char* type, ods_rec_kind_t* kind) {
 
 static CFStringRef cfs(const char* s) { return CFStringCreateWithCString(NULL, s, kCFStringEncodingUTF8); }
 
-static void put(CFMutableDictionaryRef d, const char* key, CFArrayRef values) {
+static bool put(CFMutableDictionaryRef d, const char* key, CFArrayRef values) {
+	if (!values) return false;
 	CFStringRef k = cfs(key);
+	if (!k) { CFRelease(values); return false; }
 	CFDictionarySetValue(d, k, values);
 	CFRelease(k);
 	CFRelease(values);
+	return true;
 }
 
-static void put_text(CFMutableDictionaryRef d, const char* key, const char* text) {
+static bool put_text(CFMutableDictionaryRef d, const char* key, const char* text) {
 	CFStringRef s = cfs(text);
-	put(d, key, CFArrayCreate(NULL, (const void**)&s, 1, &kCFTypeArrayCallBacks));
+	if (!s) return false;
+	CFArrayRef arr = CFArrayCreate(NULL, (const void**)&s, 1, &kCFTypeArrayCallBacks);
 	CFRelease(s);
+	return put(d, key, arr);
 }
 
-static void put_id(CFMutableDictionaryRef d, const char* key, int32_t id) {
+static bool put_id(CFMutableDictionaryRef d, const char* key, int32_t id) {
 	char buf[16];
 	snprintf(buf, sizeof(buf), "%d", id);
-	put_text(d, key, buf);
+	return put_text(d, key, buf);
 }
 
 /* The stored record as {attribute: [values]}; optional attributes that are empty are left out. */
 static CFDictionaryRef record_attrs(const ods_api_result_t* r, ods_rec_kind_t kind) {
 	CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	if (!d) return NULL;
+	bool ok = true;
 	if (kind == ODS_REC_USER) {
-		put_text(d, K_NAME, r->user.name);
-		put_id(d, K_UID, r->user.uid);
-		put_id(d, K_GID, r->user.gid);
-		put_text(d, K_UUID, r->user.uuid);
-		if (r->user.realname[0]) put_text(d, K_REALNAME, r->user.realname);
-		put_text(d, K_HOME, r->user.home);
-		put_text(d, K_SHELL, r->user.shell);
+		ok = put_text(d, K_NAME, r->user.name) && put_id(d, K_UID, r->user.uid) && put_id(d, K_GID, r->user.gid) &&
+		     put_text(d, K_UUID, r->user.uuid) && (!r->user.realname[0] || put_text(d, K_REALNAME, r->user.realname)) &&
+		     put_text(d, K_HOME, r->user.home) && put_text(d, K_SHELL, r->user.shell);
 	} else {
-		put_text(d, K_NAME, r->group.name);
-		put_id(d, K_GID, r->group.gid);
-		put_text(d, K_UUID, r->group.uuid);
-		if (r->group.nmembers) {
+		ok = put_text(d, K_NAME, r->group.name) && put_id(d, K_GID, r->group.gid) && put_text(d, K_UUID, r->group.uuid);
+		if (ok && r->group.nmembers) {
 			CFMutableArrayRef m = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
-			for (size_t i = 0; i < r->group.nmembers; ++i) {
-				CFStringRef s = cfs(r->group.members[i]);
-				CFArrayAppendValue(m, s);
-				CFRelease(s);
+			if (!m) { ok = false; }
+			else {
+				for (size_t i = 0; i < r->group.nmembers; ++i) {
+					CFStringRef s = cfs(r->group.members[i]);
+					if (!s) { ok = false; break; }
+					CFArrayAppendValue(m, s);
+					CFRelease(s);
+				}
+				if (ok) ok = put(d, K_MEMBERS, m);
+				else CFRelease(m);
 			}
-			put(d, K_MEMBERS, m);
 		}
 	}
+	if (!ok) { CFRelease(d); return NULL; }
 	return d;
 }
 
@@ -126,6 +133,7 @@ typedef enum { SHAPE_CREATE, SHAPE_OTHER, SHAPE_BOTH } shape_t;
 
 static uint64_t fail(CFStringRef function, shape_t shape, uint64_t code, const char* info, CFDataRef* reply) {
 	CFStringRef text = cfs(info);
+	if (!text) return ODD_OD_DAEMON;
 	*reply = encode(shape == SHAPE_CREATE ? schema_construct_result(function, 1, text) :
 	                shape == SHAPE_OTHER ? schema_construct_result(function, 2, NULL, text) : schema_construct_result(function, 2, text, text));
 	CFRelease(text);
@@ -147,31 +155,32 @@ static void free_values(char** v, size_t n) {
 	free(v);
 }
 
-/* The values of a Set (a list of strings) or the single value of Add/Remove; false on a wrong type or no memory. */
-static bool value_params(const params_t* p, fn_t fn, char*** out, size_t* n) {
+/* The values of a Set (a list of strings) or the single value of Add/Remove: 0 ok, -1 wrong params, -2 no memory. */
+static int value_params(const params_t* p, fn_t fn, char*** out, size_t* n) {
 	CFTypeRef v = schema_get_value_at_index(p->list, 3);
 	CFIndex count = 1;
 	char** vals;
 	*out = NULL;
 	*n = 0;
 	if (fn == FN_SET) {
-		if (v == NULL || CFGetTypeID(v) != CFArrayGetTypeID()) return false;
+		if (v == NULL || CFGetTypeID(v) != CFArrayGetTypeID()) return -1;
 		count = CFArrayGetCount(v);
 	}
 	vals = calloc(count + 1, sizeof(*vals));
-	if (!vals) return false;
+	if (!vals) return -2;
 	for (CFIndex i = 0; i < count; ++i) {
 		CFTypeRef e = fn == FN_SET ? CFArrayGetValueAtIndex(v, i) : v;
 		CFIndex used = 0;
-		if (e == kCFNull || e == NULL || CFGetTypeID(e) != CFStringGetTypeID()) { free_values(vals, count); return false; }
+		if (e == kCFNull || e == NULL || CFGetTypeID(e) != CFStringGetTypeID()) { free_values(vals, count); return -1; }
 		vals[i] = malloc(SCHEMA_MAX_STRING + 1);
-		if (!vals[i] || CFStringGetBytes(e, CFRangeMake(0, CFStringGetLength(e)), kCFStringEncodingUTF8, 0, false, (UInt8*)vals[i], SCHEMA_MAX_STRING, &used) != CFStringGetLength(e)) { free_values(vals, count); return false; }
+		if (!vals[i]) { free_values(vals, count); return -2; }
+		if (CFStringGetBytes(e, CFRangeMake(0, CFStringGetLength(e)), kCFStringEncodingUTF8, 0, false, (UInt8*)vals[i], SCHEMA_MAX_STRING, &used) != CFStringGetLength(e)) { free_values(vals, count); return -1; }
 		vals[i][used] = 0;
-		if (strlen(vals[i]) != (size_t)used) { free_values(vals, count); return false; }
+		if (strlen(vals[i]) != (size_t)used) { free_values(vals, count); return -1; }
 	}
 	*out = vals;
 	*n = count;
-	return true;
+	return 0;
 }
 
 uint64_t odd_api_handle(const ods_api_env_t* env, ods_world_t* world, uid_t euid, CFDataRef request, CFDataRef* reply, bool* changed) {
@@ -197,6 +206,7 @@ uint64_t odd_api_handle(const ods_api_env_t* env, ods_world_t* world, uid_t euid
 	p.list = list;
 	for (f = 0; f < sizeof(functions) / sizeof(*functions); ++f) {
 		CFStringRef n = cfs(functions[f].name);
+		if (!n) { code = ODD_OD_DAEMON; goto done; }
 		bool same = CFStringCompare(function, n, 0) == kCFCompareEqualTo;
 		CFRelease(n);
 		if (same) break;
@@ -209,9 +219,11 @@ uint64_t odd_api_handle(const ods_api_env_t* env, ods_world_t* world, uid_t euid
 		fn_t fn = functions[f].fn;
 		bool create = fn == FN_CREATE;
 		shape_t shape = create ? SHAPE_CREATE : SHAPE_OTHER;
+		int vrc = 0;
 		if (CFArrayGetCount(list) != functions[f].nparams || !text_param(&p, 0, type) || !text_param(&p, 1, name) || (fn >= FN_SET && !text_param(&p, 2, attr)) ||
-		    (fn >= FN_SET && !value_params(&p, fn, &values, &nvalues))) {
-			code = fail(function, shape, ODD_OD_PARAMETER, "wrong parameters", reply);
+		    (fn >= FN_SET && (vrc = value_params(&p, fn, &values, &nvalues)) != 0)) {
+			code = vrc == -2 ? fail(function, shape, ODD_OD_DAEMON, "out of memory", reply)
+			                 : fail(function, shape, ODD_OD_PARAMETER, "wrong parameters", reply);
 			goto done;
 		}
 		if (!kind_of(type, &kind)) {
@@ -227,11 +239,16 @@ uint64_t odd_api_handle(const ods_api_env_t* env, ods_world_t* world, uid_t euid
 		if (code != 0) {
 			code = fail(function, shape, code, res.info ? res.info : "the operation failed", reply);
 		} else {
-			if (fn != FN_DELETE) out = record_attrs(&res, kind);
+			if (fn != FN_DELETE) {
+				out = record_attrs(&res, kind);
+				if (!out) { code = ODD_OD_DAEMON; ods_api_result_free(&res); goto done; }
+			}
 			if (create) {
 				CFStringRef n = cfs(kind == ODS_REC_USER ? res.user.name : res.group.name);
-				*reply = encode(schema_construct_result(function, 2, n, out));
-				CFRelease(n);
+				if (n) {
+					*reply = encode(schema_construct_result(function, 2, n, out));
+					CFRelease(n);
+				}
 			} else {
 				*reply = encode(schema_construct_result(function, 2, out, NULL));
 			}
