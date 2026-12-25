@@ -27,6 +27,8 @@
 #include <pwd.h>
 #include <grp.h>
 #include <string.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include <uuid/uuid.h>
 #include <notify.h>
 #include <notify_keys.h>
@@ -507,11 +509,25 @@ static void start_api_service(void) {
 	xpc_connection_resume(api_service_listener);
 }
 
+// Nothing else creates the store in a prefix, and the record writer needs both record directories.
+static void create_record_dirs(void) {
+	static const char* const dirs[] = {
+		"/var/db", "/var/db/dslocal", "/var/db/dslocal/nodes", "/var/db/dslocal/nodes/Default",
+		ODD_DSLOCAL_USERS_DIR, ODD_DSLOCAL_GROUPS_DIR,
+	};
+	for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+		if (mkdir(dirs[i], 0755) != 0 && errno != EEXIST) {
+			general_log_error("cannot create %s: %s", dirs[i], strerror(errno));
+		}
+	}
+}
+
 static void start_libinfo_service(void) {
 	// Libinfo's ds module would send this daemon's own getpw*/getgr* calls (the membership service makes
 	// them) back to this daemon. Flat files only, from the first call on.
 	si_search_module_set_flags("ds", 1);
 
+	create_record_dirs();
 	ods_world_init(&world, ODD_PASSWD_PATH, ODD_MASTER_PASSWD_PATH, ODD_GROUP_PATH, ODD_DSLOCAL_USERS_DIR, ODD_DSLOCAL_GROUPS_DIR, odd_dslocal_load);
 	refresh_world_locked();
 
