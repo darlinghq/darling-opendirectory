@@ -19,6 +19,7 @@
 
 #include <xpc/xpc.h>
 #include <dispatch/dispatch.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <opendirectory/odipc.h>
 #include <errno.h>
@@ -483,6 +484,16 @@ static void handle_new_api_connection(xpc_connection_t connection) {
 
 static void start_api_service(void) {
 	ods_record_set_log(record_write_log);
+	ods_err_t e = ods_record_ensure_dir(ODD_DSLOCAL_USERS_DIR);
+	if (e) {
+		fprintf(stderr, "opendirectoryd: failed to create %s (%d)\n", ODD_DSLOCAL_USERS_DIR, (int)e);
+		general_log_error("failed to create %s (%d)", ODD_DSLOCAL_USERS_DIR, (int)e);
+	}
+	e = ods_record_ensure_dir(ODD_DSLOCAL_GROUPS_DIR);
+	if (e) {
+		fprintf(stderr, "opendirectoryd: failed to create %s (%d)\n", ODD_DSLOCAL_GROUPS_DIR, (int)e);
+		general_log_error("failed to create %s (%d)", ODD_DSLOCAL_GROUPS_DIR, (int)e);
+	}
 	ods_api_env_init(&api_env, ODD_DSLOCAL_USERS_DIR, ODD_DSLOCAL_GROUPS_DIR);
 
 	api_service_queue = dispatch_queue_create(ODD_API_SERVICE_NAME, DISPATCH_QUEUE_CONCURRENT);

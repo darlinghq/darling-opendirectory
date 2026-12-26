@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 
@@ -231,4 +232,29 @@ ods_err_t ods_record_remove(const char* dir, const char* name) {
 	if (unlink(path) != 0) return errno == ENOENT ? ODS_E_NOT_FOUND : ODS_E_IO;
 	sync_dir(dir);
 	return ODS_OK;
+}
+
+static ods_err_t ensure_one_dir(const char* path) {
+	if (mkdir(path, 0755) == 0) return ODS_OK;
+	if (errno != EEXIST) return ODS_E_IO;
+	struct stat st;
+	if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) return ODS_E_IO;
+	return ODS_OK;
+}
+
+ods_err_t ods_record_ensure_dir(const char* dir) {
+	if (dir == NULL || dir[0] == '\0') return ODS_E_INVALID_NAME;
+	size_t len = strlen(dir);
+	if (len >= PATH_MAX) return ODS_E_TOO_LONG;
+	char buf[PATH_MAX];
+	memcpy(buf, dir, len + 1);
+	while (len > 1 && buf[len - 1] == '/') buf[--len] = '\0';
+	for (char* p = buf + 1; *p; ++p) {
+		if (*p != '/') continue;
+		*p = '\0';
+		ods_err_t e = ensure_one_dir(buf);
+		*p = '/';
+		if (e) return e;
+	}
+	return ensure_one_dir(buf);
 }

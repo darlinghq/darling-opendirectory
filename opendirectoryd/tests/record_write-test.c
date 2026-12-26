@@ -4,6 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -328,6 +329,44 @@ static void round_trip(void) {
 	free(xml);
 }
 
+static void ensure_dir(const char* dir) {
+	char a[PATH_MAX], b[PATH_MAX], c[PATH_MAX], cslash[PATH_MAX], brep[PATH_MAX], blocker[PATH_MAX], bsub[PATH_MAX], toolong[PATH_MAX + 2];
+	CHECK(snprintf(a, sizeof(a), "%s/a", dir) < (int)sizeof(a));
+	CHECK(snprintf(b, sizeof(b), "%s/a/b", dir) < (int)sizeof(b));
+	CHECK(snprintf(c, sizeof(c), "%s/a/b/c", dir) < (int)sizeof(c));
+	CHECK(snprintf(cslash, sizeof(cslash), "%s/a/b/c///", dir) < (int)sizeof(cslash));
+	CHECK(snprintf(brep, sizeof(brep), "%s/a//b", dir) < (int)sizeof(brep));
+	CHECK(snprintf(blocker, sizeof(blocker), "%s/blocker", dir) < (int)sizeof(blocker));
+	CHECK(snprintf(bsub, sizeof(bsub), "%s/blocker/sub", dir) < (int)sizeof(bsub));
+	memset(toolong, 'x', sizeof(toolong) - 1);
+	toolong[sizeof(toolong) - 1] = '\0';
+
+	CHECK_ERR(ODS_E_INVALID_NAME, ods_record_ensure_dir(""));
+	CHECK_ERR(ODS_E_INVALID_NAME, ods_record_ensure_dir(NULL));
+	CHECK_ERR(ODS_E_TOO_LONG, ods_record_ensure_dir(toolong));
+	CHECK_ERR(ODS_OK, ods_record_ensure_dir("/"));
+	CHECK_ERR(ODS_OK, ods_record_ensure_dir(cslash));
+	struct stat st;
+	CHECK(stat(c, &st) == 0 && S_ISDIR(st.st_mode));
+	CHECK_ERR(ODS_OK, ods_record_ensure_dir(c));
+	CHECK_ERR(ODS_OK, ods_record_ensure_dir(brep));
+
+	ods_user_t u = user("ensured");
+	CHECK_ERR(ODS_OK, ods_record_write_user(c, &u));
+	CHECK_ERR(ODS_OK, ods_record_remove(c, "ensured"));
+
+	FILE* f = fopen(blocker, "w");
+	CHECK(f != NULL);
+	if (f) fclose(f);
+	CHECK_ERR(ODS_E_IO, ods_record_ensure_dir(blocker));
+	CHECK_ERR(ODS_E_IO, ods_record_ensure_dir(bsub));
+
+	unlink(blocker);
+	rmdir(c);
+	rmdir(b);
+	rmdir(a);
+}
+
 int main(int argc, char** argv) {
 	if (argc != 2) { fprintf(stderr, "usage: record_write-test DIR\n"); return 2; }
 	render_user();
@@ -335,6 +374,7 @@ int main(int argc, char** argv) {
 	refusals();
 	round_trip();
 	files(argv[1]);
+	ensure_dir(argv[1]);
 	fsync_failure(argv[1]);
 	return finish("record_write-test");
 }

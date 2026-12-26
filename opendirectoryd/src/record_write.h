@@ -46,4 +46,8 @@ void ods_record_set_log(ods_record_log_t);
 /* Unlinks dir/<name>.plist and fsyncs dir. ODS_E_NOT_FOUND when there is no such file. */
 ods_err_t ods_record_remove(const char* dir, const char* name);
 
+/* Creates dir and any missing parent directories (mode 0755, masked by umask). Returns
+ * ODS_E_INVALID_NAME, ODS_E_TOO_LONG, or ODS_E_IO; ods_record_write_* still fails on missing dirs. */
+ods_err_t ods_record_ensure_dir(const char* dir);
+
 #endif
