@@ -30,11 +30,11 @@
 		<true/>
 		<key>com.apple.system.DirectoryService.membership_v1</key>
 		<true/>
+		-->
 		<key>com.apple.system.opendirectoryd.api</key>
 		<true/>
 		<key>com.apple.system.opendirectoryd.libinfo</key>
 		<true/>
-		-->
 		<key>com.apple.system.opendirectoryd.membership</key>
 		<true/>
 	</dict>
